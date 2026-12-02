@@ -6,13 +6,15 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Cause, Effect, Schema } from "effect";
+import { attempt, jobError, messageOf } from "../../../Hub/src/errors.ts";
 import { stamp } from "../../../Hub/src/ids.ts";
 import { sha256Hex, type RecordPost, type Sha256 } from "../../../Hub/src/record.ts";
 import { windowWait } from "../../../Hub/src/share.ts";
 import { readHead, readRecord, recordDirs, type TextSha256 } from "./archive.ts";
 import { monoFlac, scanWav, type ChannelResult } from "./audio.ts";
 import type { ConfirmedTexts, ConfirmStore } from "./confirms.ts";
-import { HubClient, RecordRefused, StopRun, type HubTarget, type Stop } from "./hub-client.ts";
+import { HubClient, StopRun, type HubTarget, type Stop } from "./hub-client.ts";
 
 export type SyncOptions = {
   archiveRoot: string;
@@ -26,13 +28,15 @@ export type SyncOptions = {
 };
 
 /// resend: the record has a confirm, but its texts changed since.
-export type Selected = {
-  dir: string;
-  recordingId: string;
-  recordedAt: string | null;
-  resend: boolean;
-};
+export const Selected = Schema.Struct({
+  dir: Schema.mutableKey(Schema.String),
+  recordingId: Schema.mutableKey(Schema.String),
+  recordedAt: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  resend: Schema.mutableKey(Schema.Boolean),
+});
+export type Selected = typeof Selected.Type;
 
+// RunSummary stays a TypeScript type: it uses the imported type Stop.
 export type RunSummary = {
   event: "run";
   selected: number;
@@ -45,35 +49,43 @@ export type RunSummary = {
 
 /// Every record without a stored confirm or whose texts differ from it, oldest first, after --since
 /// and narrowed by --only. A folder that cannot be read is reported through onError and left out.
-export async function selectRecords(opts: {
+export const selectRecords = Effect.fn("selectRecords")(function* (opts: {
   archiveRoot: string;
   confirmed: Map<string, ConfirmedTexts>;
   since: string | null;
   only: string | null;
   onError: (dir: string, error: unknown) => void;
-}): Promise<Selected[]> {
-  const since = stamp(opts.since);
+}) {
+  const since = yield* stamp(opts.since);
   const only = opts.only?.toLowerCase() ?? null;
   const out: Selected[] = [];
-  for (const dir of await recordDirs(opts.archiveRoot)) {
-    try {
-      const head = await readHead(dir);
-      if (only && head.recordingId !== only) continue;
-      if (since && (head.recordedAt === null || head.recordedAt < since)) continue;
+  for (const dir of yield* recordDirs(opts.archiveRoot)) {
+    const picked = yield* Effect.gen(function* () {
+      const head = yield* readHead(dir);
+      if (only && head.recordingId !== only) return null;
+      if (since && (head.recordedAt === null || head.recordedAt < since)) return null;
       const confirmed = opts.confirmed.get(head.recordingId);
       if (confirmed) {
-        const now = (await readRecord(dir)).textSha256;
-        if (now.raw === confirmed.raw && now.clean === confirmed.clean) continue;
+        const now = (yield* readRecord(dir)).textSha256;
+        if (now.raw === confirmed.raw && now.clean === confirmed.clean) return null;
       }
-      out.push({ dir, ...head, resend: confirmed !== undefined });
-    } catch (error) {
-      opts.onError(dir, error);
-    }
+      const selected: Selected = { dir, ...head, resend: confirmed !== undefined };
+      return selected;
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.sync(() => {
+          opts.onError(dir, Cause.squash(cause));
+          return null;
+        }),
+      ),
+    );
+    if (picked) out.push(picked);
   }
   return out.sort((a, b) => (a.recordedAt ?? "").localeCompare(b.recordedAt ?? ""));
-}
+});
 
 /// What a post holds and what its confirm must hold.
+// Prepared stays a TypeScript type: it uses the imported type RecordPost.
 export type Prepared = {
   post: RecordPost;
   recordingId: string;
@@ -83,6 +95,7 @@ export type Prepared = {
   channels: ChannelResult | null;
 };
 
+// FlacAudio stays a TypeScript type: it uses the generic type `NonNullable<RecordPost["audio"]>`.
 export type FlacAudio = {
   audio: NonNullable<RecordPost["audio"]>;
   flacSha: Sha256;
@@ -93,36 +106,38 @@ export type FlacAudio = {
 /// Scan a source WAV and make its mono FLAC in a temp folder (never in the archive). The post sends
 /// the WAV's SHA-256 as audio.source_sha256. A WAV that does not hash to `expected` fails.
 /// A WAV with 0 frames holds no audio: it returns null, like a take with no WAV.
-export async function flacAudio(wav: string, expected: Sha256): Promise<FlacAudio | null> {
-  const scan = await scanWav(wav);
+export const flacAudio = Effect.fn("flacAudio")(function* (wav: string, expected: Sha256) {
+  const scan = yield* scanWav(wav);
   if (scan.sha256 !== expected)
-    throw new Error("the source WAV does not hash to its listed sha256");
+    return yield* jobError("the source WAV does not hash to its listed sha256");
   const frames = Math.floor(scan.layout.dataBytes / scan.layout.blockAlign);
   if (frames === 0) return null;
-  const temp = await mkdtemp(join(tmpdir(), "transcriber-hub-sync-"));
-  try {
-    const flac = await monoFlac(wav, temp, frames);
-    const flacSha = sha256Hex(flac);
-    return {
-      flacSha,
-      flacBytes: flac.length,
-      channels: scan.channels,
-      audio: {
-        sha256: flacSha,
-        source_sha256: scan.sha256,
-        source_bytes: scan.bytes,
-        sample_rate: scan.layout.sampleRate,
-        frame_count: frames,
-        flac_base64: Buffer.from(flac).toString("base64"),
-      },
-    };
-  } finally {
-    await rm(temp, { recursive: true, force: true });
-  }
-}
-
-async function prepare(dir: string): Promise<Prepared> {
-  const record = await readRecord(dir);
+  return yield* Effect.acquireUseRelease(
+    attempt(() => mkdtemp(join(tmpdir(), "transcriber-hub-sync-"))),
+    (temp) => monoFlac(wav, temp, frames),
+    (temp) => Effect.promise(() => rm(temp, { recursive: true, force: true })),
+  ).pipe(
+    Effect.map((flac) => {
+      const flacSha = sha256Hex(flac);
+      const audio: FlacAudio = {
+        flacSha,
+        flacBytes: flac.length,
+        channels: scan.channels,
+        audio: {
+          sha256: flacSha,
+          source_sha256: scan.sha256,
+          source_bytes: scan.bytes,
+          sample_rate: scan.layout.sampleRate,
+          frame_count: frames,
+          flac_base64: Buffer.from(flac).toString("base64"),
+        },
+      };
+      return audio;
+    }),
+  );
+});
+const prepare = Effect.fn("prepare")(function* (dir: string) {
+  const record = yield* readRecord(dir);
   const base = { recordingId: record.recordingId, textSha256: record.textSha256 };
   if (!record.sourceWav)
     return {
@@ -132,7 +147,7 @@ async function prepare(dir: string): Promise<Prepared> {
       flacBytes: null,
       channels: null,
     };
-  const a = await flacAudio(record.sourceWav.path, record.sourceWav.sha256);
+  const a = yield* flacAudio(record.sourceWav.path, record.sourceWav.sha256);
   if (!a)
     return {
       ...base,
@@ -141,14 +156,15 @@ async function prepare(dir: string): Promise<Prepared> {
       flacBytes: null,
       channels: null,
     };
-  return {
+  const prepared: Prepared = {
     ...base,
     post: { ...record.post, audio: a.audio },
     flacSha: a.flacSha,
     flacBytes: a.flacBytes,
     channels: a.channels,
   };
-}
+  return prepared;
+});
 
 /// The fields of the hub's reply that differ from what was sent. Empty: the hub holds the record.
 export function confirmMismatches(reply: unknown, p: Prepared): string[] {
@@ -166,10 +182,9 @@ export function confirmMismatches(reply: unknown, p: Prepared): string[] {
   ];
   return want.filter(([, got, expected]) => got !== expected).map(([field]) => field);
 }
-
-export async function runSync(opts: SyncOptions): Promise<RunSummary> {
+export const runSync = Effect.fn("runSync")(function* (opts: SyncOptions) {
   const now = opts.now ?? (() => new Date());
-  const selected = await selectRecords({
+  const selected = yield* selectRecords({
     archiveRoot: opts.archiveRoot,
     confirmed: opts.store.confirmedTexts(),
     since: opts.since,
@@ -200,10 +215,10 @@ export async function runSync(opts: SyncOptions): Promise<RunSummary> {
   if (!selected.length) return summary;
 
   const hub = new HubClient(opts.target);
-  try {
-    summary.hub = await hub.connect();
+  const send = Effect.gen(function* () {
+    summary.hub = yield* hub.connect();
     for (const s of selected) {
-      assertClientWindow(now());
+      yield* clientWindowOpen(now());
       const started = Date.now();
       const base = {
         event: "record",
@@ -211,15 +226,23 @@ export async function runSync(opts: SyncOptions): Promise<RunSummary> {
         recorded_at: s.recordedAt,
         resend: s.resend,
       };
-      let p: Prepared;
-      try {
-        p = await prepare(s.dir);
-      } catch (error) {
-        summary.failed++;
-        summary.left--;
-        opts.log({ ...base, result: "failed", stage: "prepare", error: message(error) });
-        continue;
-      }
+      const prepared = yield* prepare(s.dir).pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => {
+            summary.failed++;
+            summary.left--;
+            opts.log({
+              ...base,
+              result: "failed",
+              stage: "prepare",
+              error: message(Cause.squash(cause)),
+            });
+            return null;
+          }),
+        ),
+      );
+      if (prepared === null) continue;
+      const p = prepared;
       const facts = {
         flac_sha256: p.flacSha,
         flac_bytes: p.flacBytes,
@@ -229,68 +252,73 @@ export async function runSync(opts: SyncOptions): Promise<RunSummary> {
         has_raw: p.textSha256.raw !== null,
         has_clean: p.textSha256.clean !== null,
       };
-      assertClientWindow(now()); // preparation can end inside the window
-      try {
-        const reply = await hub.post(p.post);
-        const mismatches = confirmMismatches(reply, p);
-        summary.left--;
-        if (mismatches.length) {
-          summary.failed++;
-          opts.log({ ...base, ...facts, result: "failed", stage: "confirm", mismatches });
-          continue;
-        }
-        opts.store.put({
-          recording_id: p.recordingId,
-          flac_sha256: p.flacSha,
-          raw_sha256: p.textSha256.raw,
-          clean_sha256: p.textSha256.clean,
-          channels: p.channels,
-          confirmed_at: now().toISOString(),
-          hub: hub.address ?? "",
-        });
-        summary.confirmed++;
-        opts.log({
-          ...base,
-          ...facts,
-          result: "confirmed",
-          hub: hub.address,
-          ms: Date.now() - started,
-        });
-      } catch (error) {
-        if (error instanceof RecordRefused) {
-          summary.failed++;
-          summary.left--;
-          opts.log({
-            ...base,
-            ...facts,
-            result: "failed",
-            stage: "post",
-            status: error.status,
-            code: error.code,
-            message: error.detail,
-          });
-          continue;
-        }
-        throw error;
+      yield* clientWindowOpen(now()); // preparation can end inside the window
+      const reply = yield* hub.post(p.post).pipe(
+        Effect.catchTag("RecordRefused", (error) =>
+          Effect.sync(() => {
+            summary.failed++;
+            summary.left--;
+            opts.log({
+              ...base,
+              ...facts,
+              result: "failed",
+              stage: "post",
+              status: error.status,
+              code: error.code,
+              message: error.detail,
+            });
+            return refusedReply;
+          }),
+        ),
+      );
+      if (reply === refusedReply) continue;
+      const mismatches = confirmMismatches(reply, p);
+      summary.left--;
+      if (mismatches.length) {
+        summary.failed++;
+        opts.log({ ...base, ...facts, result: "failed", stage: "confirm", mismatches });
+        continue;
       }
+      opts.store.put({
+        recording_id: p.recordingId,
+        flac_sha256: p.flacSha,
+        raw_sha256: p.textSha256.raw,
+        clean_sha256: p.textSha256.clean,
+        channels: p.channels,
+        confirmed_at: now().toISOString(),
+        hub: hub.address ?? "",
+      });
+      summary.confirmed++;
+      opts.log({
+        ...base,
+        ...facts,
+        result: "confirmed",
+        hub: hub.address,
+        ms: Date.now() - started,
+      });
     }
-  } catch (error) {
-    if (!(error instanceof StopRun)) throw error;
-    summary.stopped = error.stop;
-  }
+  });
+  yield* send.pipe(
+    Effect.catchTag("StopRun", (error) => Effect.sync(() => (summary.stopped = error.stop))),
+  );
   return summary;
-}
+});
+
+/// Marks a post that the hub refused, after its log line.
+const refusedReply = Symbol("refused");
 
 /// The client stops itself in the NAS window (10:57 to 12:00 UTC) before it sends the next record,
 /// the same way the hub would refuse it with 503.
-export function assertClientWindow(at: Date) {
+export function clientWindowOpen(at: Date): Effect.Effect<void, StopRun> {
   const wait = windowWait(at);
-  if (wait > 0)
-    throw new StopRun({
-      kind: "nas_window",
-      retryAfter: String(wait),
-    });
+  return wait > 0
+    ? Effect.fail(
+        new StopRun({
+          stop: { kind: "nas_window", retryAfter: String(wait) },
+          message: "stop: nas_window",
+        }),
+      )
+    : Effect.void;
 }
 
-export const message = (error: unknown) =>
-  (error instanceof Error ? error.message : String(error)).slice(0, 300);
+export const message = (error: unknown) => messageOf(error).slice(0, 300);

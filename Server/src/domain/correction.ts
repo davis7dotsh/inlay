@@ -1,5 +1,6 @@
 import type { TextProcessingRecord, VerifiedTextRepair } from "../api.ts";
 import { caseFold } from "./dictionary.ts";
+import { Schema } from "effect";
 
 /** Conservative deterministic validation after a generative proofread. */
 export const maxInputCharacters = 6_000;
@@ -55,8 +56,17 @@ const contractions: Record<string, string[]> = {
   "mightn't": ["might", "not"],
 };
 
-type Token = { word: string; start: number; end: number };
-type Span = { start: number; end: number };
+const Token = Schema.Struct({
+  word: Schema.mutableKey(Schema.String),
+  start: Schema.mutableKey(Schema.Number),
+  end: Schema.mutableKey(Schema.Number),
+});
+type Token = typeof Token.Type;
+const Span = Schema.Struct({
+  start: Schema.mutableKey(Schema.Number),
+  end: Schema.mutableKey(Schema.Number),
+});
+type Span = typeof Span.Type;
 
 const graphemes = (text: string) => Array.from(segmenter.segment(text), (part) => part.segment);
 const same = <T>(left: readonly T[], right: readonly T[]) =>

@@ -28,27 +28,37 @@ import {
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip, gunzipSync, gzipSync } from "node:zlib";
+import { Effect, Schema } from "effect";
+import { attempt, IoError, jobError, type JobError } from "./errors.ts";
 
-type Value = string | number | null;
-type Row = Record<string, Value>;
-export type JsonlLine = {
-  recording: Row;
-  device: Row | null;
-  transcriptions: Row[];
-  cleanups: Row[];
-  audio: Row | null;
-};
+const Value = Schema.NullOr(Schema.Union([Schema.String, Schema.Number]));
+type Value = typeof Value.Type;
+const Row = Schema.Record(Schema.String, Schema.mutableKey(Value));
+type Row = typeof Row.Type;
+export const JsonlLine = Schema.Struct({
+  recording: Schema.mutableKey(Row),
+  device: Schema.mutableKey(Schema.NullOr(Row)),
+  transcriptions: Schema.mutableKey(Schema.mutable(Schema.Array(Row))),
+  cleanups: Schema.mutableKey(Schema.mutable(Schema.Array(Row))),
+  audio: Schema.mutableKey(Schema.NullOr(Row)),
+});
+export type JsonlLine = typeof JsonlLine.Type;
 /// The rows that no recording line holds.
-export type Rest = { devices: Row[]; audio: Row[] };
+export const Rest = Schema.Struct({
+  devices: Schema.mutableKey(Schema.mutable(Schema.Array(Row))),
+  audio: Schema.mutableKey(Schema.mutable(Schema.Array(Row))),
+});
+export type Rest = typeof Rest.Type;
 /// The rows that a JSONL file and its rest file hold, per table, with each devices and audio row once.
-export type Covered = {
-  lines: number;
-  devices: number;
-  audio: number;
-  recordings: number;
-  transcriptions: number;
-  cleanups: number;
-};
+export const Covered = Schema.Struct({
+  lines: Schema.mutableKey(Schema.Number),
+  devices: Schema.mutableKey(Schema.Number),
+  audio: Schema.mutableKey(Schema.Number),
+  recordings: Schema.mutableKey(Schema.Number),
+  transcriptions: Schema.mutableKey(Schema.Number),
+  cleanups: Schema.mutableKey(Schema.Number),
+});
+export type Covered = typeof Covered.Type;
 
 export const SCHEMA = new URL("../schema.sql", import.meta.url);
 
@@ -111,16 +121,24 @@ function* lines(
 /// line holds to a new gzip JSON file at restOut. Fails when out or restOut exists: it never
 /// replaces a file. The lines stream from the database to the file, so only one recording is in
 /// memory at a time.
-export async function exportJsonl(dbPath: string, out: string, restOut: string): Promise<Covered> {
+export const exportJsonl = (dbPath: string, out: string, restOut: string) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => new Database(dbPath, { readonly: true, strict: true })),
+    (db) => exportFrom(db, out, restOut),
+    (db) => Effect.sync(() => db.close()),
+  );
+
+const exportFrom = Effect.fn("exportFrom")(function* (db: Database, out: string, restOut: string) {
   const covered = emptyCovered();
   const devices = new Set<string>();
   const audios = new Set<string>();
-  const db = new Database(dbPath, { readonly: true, strict: true });
-  try {
-    await pipeline(
-      Readable.from(lines(db, covered, devices, audios)),
-      createGzip(),
-      createWriteStream(out, { flags: "wx", mode: 0o600 }),
+  {
+    yield* attempt(() =>
+      pipeline(
+        Readable.from(lines(db, covered, devices, audios)),
+        createGzip(),
+        createWriteStream(out, { flags: "wx", mode: 0o600 }),
+      ),
     );
     const rest: Rest = {
       devices: db
@@ -134,11 +152,9 @@ export async function exportJsonl(dbPath: string, out: string, restOut: string):
     writeFileSync(restOut, gzipSync(JSON.stringify(rest)), { flag: "wx", mode: 0o600 });
     covered.devices = devices.size + rest.devices.length;
     covered.audio = audios.size + rest.audio.length;
-  } finally {
-    db.close();
   }
   return covered;
-}
+});
 
 const isValue = (v: unknown): v is Value =>
   v === null || typeof v === "string" || typeof v === "number";
@@ -146,8 +162,9 @@ const isRow = (v: unknown): v is Row =>
   typeof v === "object" && v !== null && !Array.isArray(v) && Object.values(v).every(isValue);
 const isRows = (v: unknown): v is Row[] => Array.isArray(v) && v.every(isRow);
 
-/// Parse one JSONL line, or throw when it does not have the export's shape.
-function parseLine(text: string, at: number): JsonlLine {
+/// Parse one JSONL line, or return a JobError when it does not have the export's shape. A line that
+/// is not JSON at all throws JSON.parse's SyntaxError, which fails the rebuild's read.
+function parseLine(text: string, at: number): JsonlLine | JobError {
   const v: unknown = JSON.parse(text);
   if (
     typeof v === "object" &&
@@ -170,11 +187,11 @@ function parseLine(text: string, at: number): JsonlLine {
       cleanups: v.cleanups,
       audio: v.audio,
     };
-  throw new Error(`line ${at} of the JSONL is not a recording line`);
+  return jobError(`line ${at} of the JSONL is not a recording line`);
 }
 
-/// Parse a rest file, or throw when it does not have the rest shape.
-function parseRest(bytes: Uint8Array): Rest {
+/// Parse a rest file, or return a JobError when it does not have the rest shape.
+function parseRest(bytes: Uint8Array): Rest | JobError {
   const v: unknown = JSON.parse(
     new TextDecoder("utf-8", { fatal: true }).decode(gunzipSync(bytes)),
   );
@@ -187,7 +204,7 @@ function parseRest(bytes: Uint8Array): Rest {
     isRows(v.audio)
   )
     return { devices: v.devices, audio: v.audio };
-  throw new Error("the rest file is not a { devices, audio } object");
+  return jobError("the rest file is not a { devices, audio } object");
 }
 
 /// The columns of a table, to check each JSONL key before it goes into SQL.
@@ -204,27 +221,35 @@ function columnsOf(db: Database, table: string): Set<string> {
 /// from schema.sql. Refuses an out path that exists, or that has a -wal or -shm file beside it, and
 /// touches none of them. Every insert fails on any constraint error.
 /// The one row that the format repeats, a devices or audio row that two lines hold, goes in once,
-/// and only when both copies are the same. Throws when a table's count after the rebuild is not
+/// and only when both copies are the same. Fails when a table's count after the rebuild is not
 /// the count of rows that the files hold. A rebuild that fails removes the out file it made, with
 /// its -wal and -shm files, so the same out path works again.
-export async function rebuildJsonl(jsonl: string, rest: string, out: string): Promise<Covered> {
+export const rebuildJsonl = Effect.fn("rebuildJsonl")(function* (
+  jsonl: string,
+  rest: string,
+  out: string,
+) {
   const made = [out, `${out}-wal`, `${out}-shm`];
   const there = made.find((path) => existsSync(path));
-  if (there !== undefined) throw new Error(`${there} exists. The rebuild needs a new path`);
+  if (there !== undefined) return yield* jobError(`${there} exists. The rebuild needs a new path`);
   // "wx" fails when out exists, so every file removed below is one that this call made.
   closeSync(openSync(out, "wx", 0o600));
-  try {
-    return await fill(jsonl, rest, out);
-  } catch (error) {
-    for (const path of made) rmSync(path, { force: true });
-    throw error;
-  }
-}
+  return yield* Effect.acquireUseRelease(
+    Effect.sync(() => new Database(out, { readwrite: true, strict: true })),
+    (db) => fill(db, jsonl, rest),
+    (db) => Effect.sync(() => db.close()),
+  ).pipe(
+    Effect.tapCause(() =>
+      Effect.sync(() => {
+        for (const path of made) rmSync(path, { force: true });
+      }),
+    ),
+  );
+});
 
-/// Fill the empty database file at out from the two files. The database is closed on return.
-async function fill(jsonl: string, rest: string, out: string): Promise<Covered> {
-  const db = new Database(out, { readwrite: true, strict: true });
-  try {
+/// Fill the empty database at out from the two files. The caller closes the database.
+const fill = Effect.fn("fill")(function* (db: Database, jsonl: string, rest: string) {
+  {
     db.run(readFileSync(SCHEMA, "utf8"));
     const columns = Object.fromEntries(
       ["devices", "audio", "recordings", "transcriptions", "cleanups"].map((t) => [
@@ -233,11 +258,13 @@ async function fill(jsonl: string, rest: string, out: string): Promise<Covered> 
       ]),
     );
     const statements = new Map<string, ReturnType<Database["query"]>>();
-    const insert = (table: string, row: Row) => {
+    // insert, insertOnce and take return the JobError that stops the rebuild, or null. An insert
+    // that SQLite refuses throws its SQLiteError, which fails the rebuild's read.
+    const insert = (table: string, row: Row): JobError | null => {
       const keys = Object.keys(row);
       const bad = keys.find((k) => !columns[table]?.has(k));
       if (bad !== undefined)
-        throw new Error(`the JSONL has ${table}.${bad}, which is not a column`);
+        return jobError(`the JSONL has ${table}.${bad}, which is not a column`);
       const sql = `insert into ${table}(${keys.map((k) => `"${k}"`).join(", ")}) values (${keys.map(() => "?").join(", ")})`;
       let statement = statements.get(sql);
       if (!statement) {
@@ -245,58 +272,85 @@ async function fill(jsonl: string, rest: string, out: string): Promise<Covered> 
         statements.set(sql, statement);
       }
       statement.run(...Object.values(row));
+      return null;
     };
     // The key of each devices and audio row put in so far, with the row's JSON.
     const seen = { devices: new Map<string, string>(), audio: new Map<string, string>() };
-    const insertOnce = (table: "devices" | "audio", key: string, row: Row) => {
+    const insertOnce = (table: "devices" | "audio", key: string, row: Row): JobError | null => {
       const text = JSON.stringify(row);
       const before = seen[table].get(key);
-      if (before === text) return;
+      if (before === text) return null;
       if (before !== undefined)
-        throw new Error(`the JSONL holds two different ${table} rows with the key ${key}`);
-      insert(table, row);
+        return jobError(`the JSONL holds two different ${table} rows with the key ${key}`);
+      const failed = insert(table, row);
+      if (failed) return failed;
       seen[table].set(key, text);
+      return null;
     };
     const covered = emptyCovered();
-    const take = (text: string) => {
-      if (text === "") return;
+    const take = (text: string): JobError | null => {
+      if (text === "") return null;
       const line = parseLine(text, covered.lines + 1);
-      if (line.device) insertOnce("devices", deviceKey(line.device), line.device);
-      if (line.audio) insertOnce("audio", audioKey(line.audio), line.audio);
-      insert("recordings", line.recording);
-      for (const t of line.transcriptions) insert("transcriptions", t);
-      for (const c of line.cleanups) insert("cleanups", c);
+      if (!("recording" in line)) return line;
+      const failed =
+        (line.device && insertOnce("devices", deviceKey(line.device), line.device)) ||
+        (line.audio && insertOnce("audio", audioKey(line.audio), line.audio)) ||
+        insert("recordings", line.recording) ||
+        line.transcriptions.reduce<JobError | null>(
+          (f, t) => f ?? insert("transcriptions", t),
+          null,
+        ) ||
+        line.cleanups.reduce<JobError | null>((f, c) => f ?? insert("cleanups", c), null);
+      if (failed) return failed;
       covered.lines += 1;
       covered.recordings += 1;
       covered.transcriptions += line.transcriptions.length;
       covered.cleanups += line.cleanups.length;
+      return null;
     };
     db.run("BEGIN");
-    try {
+    yield* Effect.gen(function* () {
       // The rows that no line holds. The export never puts a row in both files.
-      const extra = parseRest(readFileSync(rest));
-      for (const d of extra.devices) insertOnce("devices", deviceKey(d), d);
-      for (const a of extra.audio) insertOnce("audio", audioKey(a), a);
-      // Lines end only at \n. pipeline() fails the rebuild on a read or gunzip error.
-      await pipeline(
-        createReadStream(jsonl),
-        createGunzip(),
-        async (source: AsyncIterable<Uint8Array>) => {
-          const decoder = new TextDecoder("utf-8", { fatal: true });
-          let tail = "";
-          for await (const chunk of source) {
-            const parts = (tail + decoder.decode(chunk, { stream: true })).split("\n");
-            tail = parts.pop() ?? "";
-            for (const part of parts) take(part);
-          }
-          take(tail + decoder.decode());
-        },
+      const extra = yield* Effect.try({
+        try: () => parseRest(readFileSync(rest)),
+        catch: (cause) => new IoError({ cause }),
+      });
+      if (!("devices" in extra)) return yield* extra;
+      for (const d of extra.devices) {
+        const failed = insertOnce("devices", deviceKey(d), d);
+        if (failed) return yield* failed;
+      }
+      for (const a of extra.audio) {
+        const failed = insertOnce("audio", audioKey(a), a);
+        if (failed) return yield* failed;
+      }
+      // Lines end only at \n. pipeline() fails the rebuild on a read or gunzip error. The reader
+      // stops at the first line that take refuses and hands back its JobError.
+      let refused: JobError | null = null;
+      yield* attempt(() =>
+        pipeline(
+          createReadStream(jsonl),
+          createGunzip(),
+          async (source: AsyncIterable<Uint8Array>) => {
+            const decoder = new TextDecoder("utf-8", { fatal: true });
+            let tail = "";
+            for await (const chunk of source) {
+              const parts = (tail + decoder.decode(chunk, { stream: true })).split("\n");
+              tail = parts.pop() ?? "";
+              for (const part of parts) {
+                refused = take(part);
+                if (refused) return;
+              }
+            }
+            refused = take(tail + decoder.decode());
+          },
+        ),
       );
+      // take sets refused inside the reader callback, which narrowing cannot see.
+      const stop = refused as JobError | null;
+      if (stop) return yield* stop;
       db.run("COMMIT");
-    } catch (error) {
-      db.run("ROLLBACK");
-      throw error;
-    }
+    }).pipe(Effect.tapCause(() => Effect.sync(() => db.run("ROLLBACK"))));
     covered.devices = seen.devices.size;
     covered.audio = seen.audio.size;
     const one = (table: string) =>
@@ -305,14 +359,14 @@ async function fill(jsonl: string, rest: string, out: string): Promise<Covered> 
       (t) => one(t) !== covered[t],
     );
     if (off.length)
-      throw new Error(`the rebuilt ${off.join(", ")} counts are not the counts the files hold`);
+      return yield* jobError(
+        `the rebuilt ${off.join(", ")} counts are not the counts the files hold`,
+      );
     // schema.sql turns on WAL. A WAL file with no -shm beside it cannot open read-only.
     db.run("PRAGMA journal_mode = DELETE");
     return covered;
-  } finally {
-    db.close();
   }
-}
+});
 
 /// SHA-256 over the text columns of a database: each transcription's text and words and each
 /// cleanup's status and text, with its ID, in ID order. The same rows give the same hash in any

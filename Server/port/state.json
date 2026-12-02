@@ -1,0 +1,138 @@
+{
+  "files": [
+    {
+      "file": "scripts/build.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "scripts/dev.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "scripts/generate-api.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "scripts/licenses.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "scripts/standalone-build-settings.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/api.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/configuration.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/data-lock.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/domain/cleaner.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/domain/composition.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/domain/correction-runtime.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/domain/correction-worker.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/domain/correction.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/domain/dictionary.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/domain/lists.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/errors.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/generated/api.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/generation-service.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/http-server.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/imports.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/inference/deepgram.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/inference/helper-process.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/inference/inference-error.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/inference/model-pins.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/inference/model-verification.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/inference/native-inference.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/log.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/main.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/storage.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/take-storage.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/validation.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "src/version.ts",
+      "state": "no-react"
+    }
+  ],
+  "lanes": {
+    "effect": "React-era",
+    "ui": "Done"
+  },
+  "rule": "CLS-STATE-PKG",
+  "unit": "codecaine/utilities/transcriber/Server"
+}

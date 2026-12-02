@@ -1,9 +1,12 @@
 import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { Console, Effect } from "effect";
 import openapiTS, { astToString } from "openapi-typescript";
 import { format, resolveConfig } from "prettier";
 import { parse } from "yaml";
+import { attempt, serverError } from "../src/errors.ts";
+import { runScript } from "./run.ts";
 
 const serverDirectory = resolve(import.meta.dir, "..");
 const repositoryDirectory = resolve(serverDirectory, "..");
@@ -15,108 +18,128 @@ const generatorVersion = "1.13.1";
 const generatorRevision = "39d49cf22abab58a07f02bb76808b5d2839b294a";
 const options = new Set(process.argv.slice(2));
 const supported = new Set(["--check", "--typescript-only", "--swift-only"]);
-for (const option of options) {
-  if (!supported.has(option)) throw new Error(`Unknown API generation option: ${option}`);
-}
-if (options.has("--typescript-only") && options.has("--swift-only")) {
-  throw new Error("Select either --typescript-only or --swift-only.");
-}
 const check = options.has("--check");
-const staging = check ? await mkdtemp(join(tmpdir(), "transcriber-api-generation-")) : undefined;
 
-async function command(arguments_: string[]) {
-  const child = Bun.spawn(arguments_, {
-    cwd: repositoryDirectory,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  if ((await child.exited) !== 0) throw new Error(`API generation failed: ${arguments_[0]}`);
-}
+const command = Effect.fn("command")(function* (arguments_: string[]) {
+  const code = yield* attempt(
+    () =>
+      Bun.spawn(arguments_, {
+        cwd: repositoryDirectory,
+        stdout: "inherit",
+        stderr: "inherit",
+      }).exited,
+  );
+  if (code !== 0) return yield* serverError(`API generation failed: ${arguments_[0]}`);
+});
 
-async function compare(expected: string, generated: string) {
-  const [existing, next] = await Promise.all([
-    readFile(expected, "utf8"),
-    readFile(generated, "utf8"),
-  ]);
-  if (existing !== next) throw new Error(`Generated API bindings are stale: ${expected}`);
-}
+const compare = Effect.fn("compare")(function* (expected: string, generated: string) {
+  const [existing, next] = yield* Effect.all(
+    [attempt(() => readFile(expected, "utf8")), attempt(() => readFile(generated, "utf8"))],
+    { concurrency: "unbounded" },
+  );
+  if (existing !== next) return yield* serverError(`Generated API bindings are stale: ${expected}`);
+});
 
-try {
-  if (!options.has("--swift-only")) {
-    const document = parse(await readFile(schemaPath, "utf8"));
-    const output = staging ? join(staging, "api.ts") : tsOutput;
-    await mkdir(dirname(output), { recursive: true });
-    const source = astToString(await openapiTS(document, { defaultNonNullable: false }));
-    const formatted = await format(source, {
-      ...(await resolveConfig(tsOutput)),
-      filepath: tsOutput,
-    });
-    await writeFile(output, formatted);
-    if (check) await compare(tsOutput, output);
-  }
-
-  if (!options.has("--typescript-only")) {
-    // The generator is a Swift development tool. Client builds use committed
-    // bindings and only depend on swift-openapi-runtime, not this checkout.
-    const generator = join(repositoryDirectory, `.build/openapi-generator-${generatorVersion}`);
-    if (!(await Bun.file(join(generator, "Package.swift")).exists())) {
-      await mkdir(dirname(generator), { recursive: true });
-      await command([
-        "git",
-        "clone",
-        "--depth",
-        "1",
-        "--branch",
-        generatorVersion,
-        "https://github.com/apple/swift-openapi-generator.git",
-        generator,
-      ]);
-    }
-    const revision = Bun.spawn(["git", "-C", generator, "rev-parse", "HEAD"], {
-      stdout: "pipe",
-      stderr: "inherit",
-    });
-    const actualRevision = (await new Response(revision.stdout).text()).trim();
-    if ((await revision.exited) !== 0 || actualRevision !== generatorRevision) {
-      throw new Error(
-        `Swift API generator checkout must match ${generatorVersion} (${generatorRevision}).`,
+const generate = (staging: string | undefined) =>
+  Effect.gen(function* () {
+    if (!options.has("--swift-only")) {
+      const document = parse(yield* attempt(() => readFile(schemaPath, "utf8")));
+      const output = staging ? join(staging, "api.ts") : tsOutput;
+      yield* attempt(() => mkdir(dirname(output), { recursive: true }));
+      const source = astToString(
+        yield* attempt(() => openapiTS(document, { defaultNonNullable: false })),
       );
+      const config = yield* attempt(() => resolveConfig(tsOutput));
+      const formatted = yield* attempt(() => format(source, { ...config, filepath: tsOutput }));
+      yield* attempt(() => writeFile(output, formatted));
+      if (check) yield* compare(tsOutput, output);
     }
-    await copyFile(
-      join(serverDirectory, "api/swift-generator.Package.resolved"),
-      join(generator, "Package.resolved"),
-    );
-    const output = staging ? join(staging, "swift") : swiftOutput;
-    await mkdir(output, { recursive: true });
-    await command([
-      "swift",
-      "run",
-      "--package-path",
-      generator,
-      "--configuration",
-      "release",
-      "swift-openapi-generator",
-      "generate",
-      schemaPath,
-      "--config",
-      swiftConfig,
-      "--output-directory",
-      output,
-    ]);
-    if (check) {
-      const expectedFiles = (await readdir(swiftOutput))
-        .filter((name) => name.endsWith(".swift"))
-        .sort();
-      const generatedFiles = (await readdir(output))
-        .filter((name) => name.endsWith(".swift"))
-        .sort();
-      if (expectedFiles.join("\n") !== generatedFiles.join("\n")) {
-        throw new Error("The generated Swift API file set is stale.");
+
+    if (!options.has("--typescript-only")) {
+      // The generator is a Swift development tool. Client builds use committed
+      // bindings and only depend on swift-openapi-runtime, not this checkout.
+      const generator = join(repositoryDirectory, `.build/openapi-generator-${generatorVersion}`);
+      if (!(yield* attempt(() => Bun.file(join(generator, "Package.swift")).exists()))) {
+        yield* attempt(() => mkdir(dirname(generator), { recursive: true }));
+        yield* command([
+          "git",
+          "clone",
+          "--depth",
+          "1",
+          "--branch",
+          generatorVersion,
+          "https://github.com/apple/swift-openapi-generator.git",
+          generator,
+        ]);
       }
-      for (const name of generatedFiles) await compare(join(swiftOutput, name), join(output, name));
+      const { actualRevision, code } = yield* attempt(async () => {
+        const revision = Bun.spawn(["git", "-C", generator, "rev-parse", "HEAD"], {
+          stdout: "pipe",
+          stderr: "inherit",
+        });
+        const actualRevision = (await new Response(revision.stdout).text()).trim();
+        return { actualRevision, code: await revision.exited };
+      });
+      if (code !== 0 || actualRevision !== generatorRevision) {
+        return yield* serverError(
+          `Swift API generator checkout must match ${generatorVersion} (${generatorRevision}).`,
+        );
+      }
+      yield* attempt(() =>
+        copyFile(
+          join(serverDirectory, "api/swift-generator.Package.resolved"),
+          join(generator, "Package.resolved"),
+        ),
+      );
+      const output = staging ? join(staging, "swift") : swiftOutput;
+      yield* attempt(() => mkdir(output, { recursive: true }));
+      yield* command([
+        "swift",
+        "run",
+        "--package-path",
+        generator,
+        "--configuration",
+        "release",
+        "swift-openapi-generator",
+        "generate",
+        schemaPath,
+        "--config",
+        swiftConfig,
+        "--output-directory",
+        output,
+      ]);
+      if (check) {
+        const expectedFiles = (yield* attempt(() => readdir(swiftOutput)))
+          .filter((name) => name.endsWith(".swift"))
+          .sort();
+        const generatedFiles = (yield* attempt(() => readdir(output)))
+          .filter((name) => name.endsWith(".swift"))
+          .sort();
+        if (expectedFiles.join("\n") !== generatedFiles.join("\n")) {
+          return yield* serverError("The generated Swift API file set is stale.");
+        }
+        for (const name of generatedFiles)
+          yield* compare(join(swiftOutput, name), join(output, name));
+      }
     }
+    yield* Console.log(check ? "API bindings match the contract." : "Generated API bindings.");
+  });
+
+const program = Effect.gen(function* () {
+  for (const option of options) {
+    if (!supported.has(option))
+      return yield* serverError(`Unknown API generation option: ${option}`);
   }
-  console.log(check ? "API bindings match the contract." : "Generated API bindings.");
-} finally {
-  if (staging) await rm(staging, { recursive: true, force: true });
-}
+  if (options.has("--typescript-only") && options.has("--swift-only")) {
+    return yield* serverError("Select either --typescript-only or --swift-only.");
+  }
+  // --check generates into a temp folder, removed after.
+  if (!check) return yield* generate(undefined);
+  return yield* Effect.acquireUseRelease(
+    attempt(() => mkdtemp(join(tmpdir(), "transcriber-api-generation-"))),
+    (staging) => generate(staging),
+    (staging) => Effect.promise(() => rm(staging, { recursive: true, force: true })),
+  );
+});
+
+runScript(program);

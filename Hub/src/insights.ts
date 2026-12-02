@@ -9,6 +9,7 @@
 // listener of the same process never waits for more than one slice.
 import type { Database } from "bun:sqlite";
 import { wordCount } from "./search.ts";
+import { Effect, Schema } from "effect";
 
 /// Takes this short or shorter are left out of words per minute: a start-and-stop is no speech.
 const MIN_SECONDS = 2;
@@ -38,31 +39,65 @@ const APP_NAMES = new Map<string, string>([
   ["us.zoom.xos", "Zoom"],
 ]);
 
-export type AppRow = { app: string | null; name: string; takes: number; words: number };
+export const AppRow = Schema.Struct({
+  app: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  name: Schema.mutableKey(Schema.String),
+  takes: Schema.mutableKey(Schema.Number),
+  words: Schema.mutableKey(Schema.Number),
+});
+export type AppRow = typeof AppRow.Type;
 
-export type Insights = {
-  words_per_minute: { value: number | null; words: number; seconds: number; formula: string };
-  total_words: { value: number; formula: string };
-  takes: { value: number; days: number; formula: string };
-  apps: { rows: AppRow[]; formula: string };
-};
+export const Insights = Schema.Struct({
+  words_per_minute: Schema.mutableKey(
+    Schema.Struct({
+      value: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+      words: Schema.mutableKey(Schema.Number),
+      seconds: Schema.mutableKey(Schema.Number),
+      formula: Schema.mutableKey(Schema.String),
+    }),
+  ),
+  total_words: Schema.mutableKey(
+    Schema.Struct({
+      value: Schema.mutableKey(Schema.Number),
+      formula: Schema.mutableKey(Schema.String),
+    }),
+  ),
+  takes: Schema.mutableKey(
+    Schema.Struct({
+      value: Schema.mutableKey(Schema.Number),
+      days: Schema.mutableKey(Schema.Number),
+      formula: Schema.mutableKey(Schema.String),
+    }),
+  ),
+  apps: Schema.mutableKey(
+    Schema.Struct({
+      rows: Schema.mutableKey(Schema.mutable(Schema.Array(AppRow))),
+      formula: Schema.mutableKey(Schema.String),
+    }),
+  ),
+});
+export type Insights = typeof Insights.Type;
 
 /// The rows of one slice: rowids after a given one, in rowid order.
 const SLICE = 1000;
 
-type TakeRow = {
-  id: number;
-  app: string | null;
-  day: string | null;
-  seconds: number | null;
+const TakeRow = Schema.Struct({
+  id: Schema.mutableKey(Schema.Number),
+  app: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  day: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  seconds: Schema.mutableKey(Schema.NullOr(Schema.Number)),
   /// 1 when the take has a cleanup: then text is its newest cleanup, else its newest raw text.
-  cleaned: number;
-  text: string | null;
-};
+  cleaned: Schema.mutableKey(Schema.Number),
+  text: Schema.mutableKey(Schema.NullOr(Schema.String)),
+});
+type TakeRow = typeof TakeRow.Type;
 
-const nextTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+/// Let the event loop run between slices, so a long count never holds the listener.
+const nextTick = Effect.callback<void>((resume) => {
+  setImmediate(() => resume(Effect.void));
+});
 
-export async function insights(db: Database): Promise<Insights> {
+export const insights = Effect.fn("insights")(function* (db: Database) {
   // coalesce reads the raw text only when there is no cleanup.
   const slice = db.query<TakeRow, [number, number]>(
     "select r.rowid as id, nullif(r.app, '') as app, substr(r.recorded_at, 1, 10) as day," +
@@ -100,9 +135,9 @@ export async function insights(db: Database): Promise<Insights> {
       apps.set(row.app, app);
     }
     if (rows < SLICE) break;
-    await nextTick();
+    yield* nextTick;
   }
-  return {
+  const result: Insights = {
     words_per_minute: {
       value: wpmSeconds > 0 ? Math.round((wpmWords / wpmSeconds) * 60) : null,
       words: wpmWords,
@@ -125,4 +160,5 @@ export async function insights(db: Database): Promise<Insights> {
       formula: "takes and words per app that was in front when the take started",
     },
   };
-}
+  return result;
+});

@@ -1,9 +1,10 @@
 #!/bin/bash
 # Install the hub sync on this Mac from a commit of the Transcriber repo, and load its LaunchAgent:
 #   Client/hub-sync/deploy/install.sh [commit]      (default HEAD)
-# It copies Client/hub-sync and Hub/src of that commit to ~/.local/share/transcriber-hub-client/
+# It copies Client/hub-sync and Hub/src (with Hub's package.json and bun.lock) of that commit to ~/.local/share/transcriber-hub-client/
 # releases/<commit>/ and points current at it, so the job never runs from a checkout that switches
-# branches, and installs the job's pinned dependencies there from Client/hub-sync/bun.lock. It copies
+# branches, and installs the job's pinned dependencies there from Client/hub-sync/bun.lock, and the
+# Hub modules' runtime dependencies (effect) from Hub/bun.lock, because the job imports Hub/src. It copies
 # config.json and hub-cert.pem to ~/.config/transcriber-hub-client/. The token comes from token.sh. It removes
 # nothing but the job's own earlier LaunchAgent registration.
 set -euo pipefail
@@ -27,9 +28,10 @@ case "$bun" in *[#\&]*) echo "install.sh: the bun path $bun holds a character th
 mkdir -p "$share/releases" "$config" "$HOME/.local/state/transcriber-hub-client" "$HOME/Library/LaunchAgents"
 if [ ! -d "$release" ]; then
   tmp=$(mktemp -d "$share/releases/.new.XXXXXX")
-  git -C "$repo" archive "$commit" Client/hub-sync Hub/src | tar -x -C "$tmp"
+  git -C "$repo" archive "$commit" Client/hub-sync Hub/src Hub/package.json Hub/bun.lock | tar -x -C "$tmp"
   # The pinned runtime dependencies (@sentry/bun for GlitchTip) from Client/hub-sync/bun.lock, without dev tools.
   (cd "$tmp/Client/hub-sync" && "$bun" install --frozen-lockfile --production --silent)
+  (cd "$tmp/Hub" && "$bun" install --frozen-lockfile --production --silent)
   mv "$tmp" "$release"
 fi
 ln -sfn "$release" "$share/current"

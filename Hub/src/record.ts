@@ -4,56 +4,77 @@
 // mapping fills. The hub derives the IDs, the created_at values and the settings JSON itself, so the
 // import of a take and a later sync of the same take write the same rows.
 import { createHash } from "node:crypto";
-import { HttpError } from "./errors.ts";
+import { Effect, Schema } from "effect";
+import { httpError, type HttpError } from "./errors.ts";
 import { cleanupId, pythonJson, stamp, transcriptionId } from "./ids.ts";
 
+// Sha256, RecordingId and DeviceId stay branded TypeScript types: parseSha, parseRecordingId and the
+// token table make them, so no Schema decodes them.
 export type Sha256 = string & { readonly __brand: "Sha256" };
 export type RecordingId = string & { readonly __brand: "RecordingId" };
 export type DeviceId = string & { readonly __brand: "DeviceId" };
 
 /// The wire shape. Each field names its source in the archive record.
-export type RecordPost = {
-  recording: {
-    recording_id: string; // metadata.id, any case
-    recorded_at: string; // metadata.timestamp
-    device_id?: string | null; // metadata.context.device.id; the token decides the stored device
-    mode: string | null; // metadata.mode
-    status: string; // metadata.status
-    language: string | null; // metadata.context.language
-    app: string | null; // metadata.context.app
-    duration_seconds: number | null; // metadata.duration_seconds
-  };
+export const RecordPost = Schema.Struct({
+  recording: Schema.mutableKey(
+    Schema.Struct({
+      recording_id: Schema.mutableKey(Schema.String),
+      recorded_at: Schema.mutableKey(Schema.String),
+      device_id: Schema.mutableKey(Schema.optionalKey(Schema.NullOr(Schema.String))),
+      mode: Schema.mutableKey(Schema.NullOr(Schema.String)),
+      status: Schema.mutableKey(Schema.String),
+      language: Schema.mutableKey(Schema.NullOr(Schema.String)),
+      app: Schema.mutableKey(Schema.NullOr(Schema.String)),
+      duration_seconds: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+    }),
+  ),
   // null when raw.txt and clean.txt are both empty (a cancelled take)
-  transcription: null | {
-    provider: string; // speech.backend, or "unknown"
-    model: string; // speech.modelID, or "unknown"
-    model_version: string | null; // speech.engineVersion
-    settings: Record<string, unknown>; // preferences language and vocabulary, speech.fallbackReason
-    processing_seconds: number | null; // speech.processingSeconds
-    detected_language: string | null; // detectedLanguage
-    text: string; // raw.txt
-  };
+  transcription: Schema.mutableKey(
+    Schema.NullOr(
+      Schema.Struct({
+        provider: Schema.mutableKey(Schema.String),
+        model: Schema.mutableKey(Schema.String),
+        model_version: Schema.mutableKey(Schema.NullOr(Schema.String)),
+        settings: Schema.mutableKey(
+          Schema.Record(Schema.String, Schema.mutableKey(Schema.Unknown)),
+        ),
+        processing_seconds: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+        detected_language: Schema.mutableKey(Schema.NullOr(Schema.String)),
+        text: Schema.mutableKey(Schema.String),
+      }),
+    ),
+  ),
   // null when clean.txt is empty
-  cleanup: null | {
-    engine: string; // "Transcriber"
-    engine_version: string | null; // textProcessing.engineVersion
-    model: string; // textProcessing.modelID, or "none"
-    model_sha256: string | null; // textProcessing.modelSHA256
-    prompt_sha256: string | null; // SHA-256 of preferences.proofreadingPrompt when textProcessing.enabled
-    status: string | null; // textProcessing.status
-    text: string; // clean.txt
-  };
+  cleanup: Schema.mutableKey(
+    Schema.NullOr(
+      Schema.Struct({
+        engine: Schema.mutableKey(Schema.String),
+        engine_version: Schema.mutableKey(Schema.NullOr(Schema.String)),
+        model: Schema.mutableKey(Schema.String),
+        model_sha256: Schema.mutableKey(Schema.NullOr(Schema.String)),
+        prompt_sha256: Schema.mutableKey(Schema.NullOr(Schema.String)),
+        status: Schema.mutableKey(Schema.NullOr(Schema.String)),
+        text: Schema.mutableKey(Schema.String),
+      }),
+    ),
+  ),
   // null for a take with no audio
-  audio: null | {
-    sha256: string; // claimed SHA-256 of the FLAC bytes
-    source_sha256: string; // SHA-256 of the original WAV
-    source_bytes: number | null;
-    sample_rate: number | null;
-    frame_count: number | null;
-    flac_base64: string; // the mono FLAC bytes
-  };
-};
+  audio: Schema.mutableKey(
+    Schema.NullOr(
+      Schema.Struct({
+        sha256: Schema.mutableKey(Schema.String),
+        source_sha256: Schema.mutableKey(Schema.String),
+        source_bytes: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+        sample_rate: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+        frame_count: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+        flac_base64: Schema.mutableKey(Schema.String),
+      }),
+    ),
+  ),
+});
+export type RecordPost = typeof RecordPost.Type;
 
+/// The rows parseRecordPost makes. They never cross a wire, so they stay a TypeScript type.
 export type Rows = {
   recording: {
     recording_id: RecordingId;
@@ -111,65 +132,62 @@ export const artifactPath = (sha: Sha256) => `artifacts/${sha.slice(0, 2)}/${sha
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 
-const bad = (message: string) => new HttpError(400, "bad_record", message);
+const bad = (message: string) => httpError(400, "bad_record", message);
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 
-function obj(parent: Obj, key: string): Obj {
+type Field<A> = Effect.Effect<A, HttpError>;
+const ok = Effect.succeed;
+const refuse = (message: string) => Effect.fail(bad(message));
+
+function obj(parent: Obj, key: string): Field<Obj> {
   const v = parent[key];
-  if (!isObj(v)) throw bad(`${key} must be an object`);
-  return v;
+  return isObj(v) ? ok(v) : refuse(`${key} must be an object`);
 }
-function objOrNull(parent: Obj, key: string): Obj | null {
+function objOrNull(parent: Obj, key: string): Field<Obj | null> {
   const v = parent[key];
-  if (v === null || v === undefined) return null;
-  if (!isObj(v)) throw bad(`${key} must be an object or null`);
-  return v;
+  if (v === null || v === undefined) return ok(null);
+  return isObj(v) ? ok(v) : refuse(`${key} must be an object or null`);
 }
-function str(o: Obj, key: string): string {
+function str(o: Obj, key: string): Field<string> {
   const v = o[key];
-  if (typeof v !== "string") throw bad(`${key} must be a string`);
-  return v;
+  return typeof v === "string" ? ok(v) : refuse(`${key} must be a string`);
 }
-function strOrNull(o: Obj, key: string): string | null {
+function strOrNull(o: Obj, key: string): Field<string | null> {
   const v = o[key];
-  if (v === null || v === undefined) return null;
-  if (typeof v !== "string") throw bad(`${key} must be a string or null`);
-  return v;
+  if (v === null || v === undefined) return ok(null);
+  return typeof v === "string" ? ok(v) : refuse(`${key} must be a string or null`);
 }
-function numOrNull(o: Obj, key: string): number | null {
+function numOrNull(o: Obj, key: string): Field<number | null> {
   const v = o[key];
-  if (v === null || v === undefined) return null;
-  if (typeof v !== "number" || !Number.isFinite(v)) throw bad(`${key} must be a number or null`);
-  return v;
+  if (v === null || v === undefined) return ok(null);
+  return typeof v === "number" && Number.isFinite(v)
+    ? ok(v)
+    : refuse(`${key} must be a number or null`);
 }
-function intOrNull(o: Obj, key: string): number | null {
-  const v = numOrNull(o, key);
-  if (v !== null && (!Number.isSafeInteger(v) || v < 0))
-    throw bad(`${key} must be a whole number or null`);
-  return v;
+const intOrNull = (o: Obj, key: string): Field<number | null> =>
+  numOrNull(o, key).pipe(
+    Effect.flatMap((v) =>
+      v !== null && (!Number.isSafeInteger(v) || v < 0)
+        ? refuse(`${key} must be a whole number or null`)
+        : ok(v),
+    ),
+  );
+
+export function parseSha(value: unknown, field: string): Field<Sha256> {
+  return typeof value === "string" && SHA.test(value)
+    ? ok(value as Sha256)
+    : refuse(`${field} must be 64 lowercase hex digits`);
 }
 
-export function parseSha(value: unknown, field: string): Sha256 {
-  if (typeof value !== "string" || !SHA.test(value))
-    throw bad(`${field} must be 64 lowercase hex digits`);
-  return value as Sha256;
-}
-
-export function parseRecordingId(value: string): RecordingId {
+export function parseRecordingId(value: string): Field<RecordingId> {
   const id = value.toLowerCase();
-  if (!UUID.test(id)) throw bad("recording_id must be a UUID");
-  return id as RecordingId;
+  return UUID.test(id) ? ok(id as RecordingId) : refuse("recording_id must be a UUID");
 }
 
-function stampOrBad(value: string): string | null {
-  try {
-    return stamp(value);
-  } catch (error) {
-    throw bad(`recorded_at: ${error instanceof Error ? error.message : "not a time"}`);
-  }
-}
+const stampOrBad = (value: string) =>
+  stamp(value).pipe(Effect.mapError((error) => bad(`recorded_at: ${error.message}`)));
 
 /// A mono FLAC begins with "fLaC" and a STREAMINFO block whose channel field is 0 (1 channel).
 function isMonoFlac(bytes: Uint8Array): boolean {
@@ -180,106 +198,113 @@ function isMonoFlac(bytes: Uint8Array): boolean {
   return ((bytes[8 + 12]! >> 1) & 0x07) === 0;
 }
 
-/// Parse the posted body into rows for the device the token names. Throws HttpError 400 for a
+/// Parse the posted body into rows for the device the token names. Fails with HttpError 400 for a
 /// malformed body or FLAC bytes that do not hash to the claimed SHA-256, and 403 when the body
 /// names another device. Nothing is written before this returns.
-export function parseRecordPost(body: unknown, device: DeviceId): Rows {
-  if (!isObj(body)) throw bad("the body must be a JSON object");
-  const r = obj(body, "recording");
-  const named = strOrNull(r, "device_id");
+export const parseRecordPost = Effect.fn("parseRecordPost")(function* (
+  body: unknown,
+  device: DeviceId,
+) {
+  if (!isObj(body)) return yield* refuse("the body must be a JSON object");
+  const r = yield* obj(body, "recording");
+  const named = yield* strOrNull(r, "device_id");
   if (named !== null && named.toLowerCase() !== device.toLowerCase())
-    throw new HttpError(403, "device_mismatch", "the record names another device than the token");
-  const recordingId = parseRecordingId(str(r, "recording_id"));
-  const at = stampOrBad(str(r, "recorded_at"));
+    return yield* httpError(
+      403,
+      "device_mismatch",
+      "the record names another device than the token",
+    );
+  const recordingId = yield* parseRecordingId(yield* str(r, "recording_id"));
+  const at = yield* stampOrBad(yield* str(r, "recorded_at"));
 
-  const a = objOrNull(body, "audio");
+  const a = yield* objOrNull(body, "audio");
   let audio: Rows["audio"] = null;
   if (a) {
-    const claimed = parseSha(a.sha256, "audio.sha256");
-    const encoded = str(a, "flac_base64");
+    const claimed = yield* parseSha(a.sha256, "audio.sha256");
+    const encoded = yield* str(a, "flac_base64");
     // Decode, then require the canonical re-encode to give back the same text. No regex: Bun's
     // regex engine stops matching a base64 pattern past about 8 MB of text (a 75 s take).
     const decoded = Buffer.from(encoded, "base64");
-    if (decoded.toString("base64") !== encoded) throw bad("audio.flac_base64 must be base64");
+    if (decoded.toString("base64") !== encoded)
+      return yield* refuse("audio.flac_base64 must be base64");
     const flac = new Uint8Array(decoded);
     if (sha256Hex(flac) !== claimed)
-      throw new HttpError(400, "bad_hash", "the FLAC bytes do not hash to audio.sha256");
-    if (!isMonoFlac(flac)) throw bad("the audio must be a mono FLAC");
+      return yield* httpError(400, "bad_hash", "the FLAC bytes do not hash to audio.sha256");
+    if (!isMonoFlac(flac)) return yield* refuse("the audio must be a mono FLAC");
     audio = {
       sha256: claimed,
-      source_sha256: parseSha(a.source_sha256, "audio.source_sha256"),
+      source_sha256: yield* parseSha(a.source_sha256, "audio.source_sha256"),
       bytes: flac.length,
-      source_bytes: intOrNull(a, "source_bytes"),
-      sample_rate: intOrNull(a, "sample_rate"),
-      frame_count: intOrNull(a, "frame_count"),
+      source_bytes: yield* intOrNull(a, "source_bytes"),
+      sample_rate: yield* intOrNull(a, "sample_rate"),
+      frame_count: yield* intOrNull(a, "frame_count"),
       nas_path: artifactPath(claimed),
       flac,
     };
   }
 
-  const t = objOrNull(body, "transcription");
-  const c = objOrNull(body, "cleanup");
-  if (c && !t) throw bad("a cleanup needs a transcription");
+  const t = yield* objOrNull(body, "transcription");
+  const c = yield* objOrNull(body, "cleanup");
+  if (c && !t) return yield* refuse("a cleanup needs a transcription");
   let transcription: Rows["transcription"] = null;
   let cleanup: Rows["cleanup"] = null;
   if (t) {
-    const provider = str(t, "provider");
-    const model = str(t, "model");
+    const provider = yield* str(t, "provider");
+    const model = yield* str(t, "model");
     const tid = transcriptionId(recordingId, provider, model, at);
-    let settings: string;
-    try {
-      settings = pythonJson(obj(t, "settings"));
-    } catch (error) {
-      throw error instanceof HttpError ? error : bad("transcription.settings must be JSON");
-    }
+    const settings = yield* pythonJson(yield* obj(t, "settings")).pipe(
+      Effect.mapError(() => bad("transcription.settings must be JSON")),
+    );
     transcription = {
       transcription_id: tid,
       recording_id: recordingId,
       provider,
       model,
-      model_version: strOrNull(t, "model_version"),
+      model_version: yield* strOrNull(t, "model_version"),
       settings,
       created_at: at,
-      processing_seconds: numOrNull(t, "processing_seconds"),
-      detected_language: strOrNull(t, "detected_language"),
-      text: str(t, "text"),
+      processing_seconds: yield* numOrNull(t, "processing_seconds"),
+      detected_language: yield* strOrNull(t, "detected_language"),
+      text: yield* str(t, "text"),
     };
     if (c) {
-      const promptSha = strOrNull(c, "prompt_sha256");
-      const modelSha = strOrNull(c, "model_sha256");
+      const promptSha = yield* strOrNull(c, "prompt_sha256");
+      const modelSha = yield* strOrNull(c, "model_sha256");
       cleanup = {
         cleanup_id: cleanupId(tid),
         transcription_id: tid,
         recording_id: recordingId,
-        engine: str(c, "engine"),
-        engine_version: strOrNull(c, "engine_version"),
-        model: str(c, "model"),
+        engine: yield* str(c, "engine"),
+        engine_version: yield* strOrNull(c, "engine_version"),
+        model: yield* str(c, "model"),
         model_sha256: modelSha,
-        prompt_sha256: promptSha === null ? null : parseSha(promptSha, "cleanup.prompt_sha256"),
+        prompt_sha256:
+          promptSha === null ? null : yield* parseSha(promptSha, "cleanup.prompt_sha256"),
         created_at: at,
-        status: strOrNull(c, "status"),
-        text: str(c, "text"),
+        status: yield* strOrNull(c, "status"),
+        text: yield* str(c, "text"),
       };
     }
   }
 
-  return {
+  const rows: Rows = {
     recording: {
       recording_id: recordingId,
       recorded_at: at,
       device_id: device,
-      mode: strOrNull(r, "mode"),
-      status: str(r, "status"),
-      language: strOrNull(r, "language"),
-      app: strOrNull(r, "app"),
-      duration_seconds: numOrNull(r, "duration_seconds"),
+      mode: yield* strOrNull(r, "mode"),
+      status: yield* str(r, "status"),
+      language: yield* strOrNull(r, "language"),
+      app: yield* strOrNull(r, "app"),
+      duration_seconds: yield* numOrNull(r, "duration_seconds"),
       audio_sha256: audio?.sha256 ?? null,
     },
     audio,
     transcription,
     cleanup,
   };
-}
+  return rows;
+});
 
 /// What the hub confirms, and what the client sends back to reconfirm before a delete.
 export type Confirm = {
@@ -292,21 +317,25 @@ export type Confirm = {
 /// that the stored FLAC was made from that WAV (null: the client holds no audio).
 export type Held = Omit<Confirm, "recording_id"> & { source_sha256?: Sha256 | null };
 
-export function parseHeld(body: unknown, recordingId: RecordingId): Held {
-  if (!isObj(body)) throw bad("the body must be a JSON object");
+export const parseHeld = Effect.fn("parseHeld")(function* (
+  body: unknown,
+  recordingId: RecordingId,
+) {
+  if (!isObj(body)) return yield* refuse("the body must be a JSON object");
   if (body.recording_id !== undefined && body.recording_id !== recordingId)
-    throw bad("recording_id in the body differs from the path");
-  const texts = obj(body, "text_sha256");
-  const shaOrNull = (v: unknown, f: string) =>
-    v === null || v === undefined ? null : parseSha(v, f);
-  return {
-    flac_sha256: shaOrNull(body.flac_sha256, "flac_sha256"),
+    return yield* refuse("recording_id in the body differs from the path");
+  const texts = yield* obj(body, "text_sha256");
+  const shaOrNull = (v: unknown, f: string): Field<Sha256 | null> =>
+    v === null || v === undefined ? ok(null) : parseSha(v, f);
+  const held: Held = {
+    flac_sha256: yield* shaOrNull(body.flac_sha256, "flac_sha256"),
     text_sha256: {
-      raw: shaOrNull(texts.raw, "text_sha256.raw"),
-      clean: shaOrNull(texts.clean, "text_sha256.clean"),
+      raw: yield* shaOrNull(texts.raw, "text_sha256.raw"),
+      clean: yield* shaOrNull(texts.clean, "text_sha256.clean"),
     },
     ...("source_sha256" in body
-      ? { source_sha256: shaOrNull(body.source_sha256, "source_sha256") }
+      ? { source_sha256: yield* shaOrNull(body.source_sha256, "source_sha256") }
       : {}),
   };
-}
+  return held;
+});

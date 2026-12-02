@@ -1,33 +1,43 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { access } from "node:fs/promises";
 import { constants } from "node:fs";
-import { InferenceError, checkCancellation } from "./inference-error";
+import { Deferred, Effect, Schema } from "effect";
+import { attempt } from "../errors.ts";
+import {
+  InferenceError,
+  awaitInference,
+  checkCancellation,
+  inferenceError,
+  whileListening,
+} from "./inference-error";
 import { logError, logInfo, logWarn } from "../log";
 
-export interface HelperResponse {
-  type: string;
-  id?: string;
-  message?: string;
-  text?: string;
-  duration?: number;
-  elapsed?: number;
-  language?: string;
-  value?: number;
-  engineVersion?: string;
-  includedTerms?: string[];
-  omittedTerms?: string[];
-  tokenCount?: number;
-  tokenBudget?: number;
-}
+export const HelperResponse = Schema.Struct({
+  type: Schema.mutableKey(Schema.String),
+  id: Schema.mutableKey(Schema.optionalKey(Schema.String)),
+  message: Schema.mutableKey(Schema.optionalKey(Schema.String)),
+  text: Schema.mutableKey(Schema.optionalKey(Schema.String)),
+  duration: Schema.mutableKey(Schema.optionalKey(Schema.Number)),
+  elapsed: Schema.mutableKey(Schema.optionalKey(Schema.Number)),
+  language: Schema.mutableKey(Schema.optionalKey(Schema.String)),
+  value: Schema.mutableKey(Schema.optionalKey(Schema.Number)),
+  engineVersion: Schema.mutableKey(Schema.optionalKey(Schema.String)),
+  includedTerms: Schema.mutableKey(Schema.optionalKey(Schema.mutable(Schema.Array(Schema.String)))),
+  omittedTerms: Schema.mutableKey(Schema.optionalKey(Schema.mutable(Schema.Array(Schema.String)))),
+  tokenCount: Schema.mutableKey(Schema.optionalKey(Schema.Number)),
+  tokenBudget: Schema.mutableKey(Schema.optionalKey(Schema.Number)),
+});
+export type HelperResponse = typeof HelperResponse.Type;
 
-export interface HelperConfiguration {
-  name: string;
-  executable: string;
-  arguments: string[];
-  requiredFiles: string[];
-  loadTimeout: number;
-  lineLimit: number;
-}
+export const HelperConfiguration = Schema.Struct({
+  name: Schema.mutableKey(Schema.String),
+  executable: Schema.mutableKey(Schema.String),
+  arguments: Schema.mutableKey(Schema.mutable(Schema.Array(Schema.String))),
+  requiredFiles: Schema.mutableKey(Schema.mutable(Schema.Array(Schema.String))),
+  loadTimeout: Schema.mutableKey(Schema.Number),
+  lineLimit: Schema.mutableKey(Schema.Number),
+});
+export type HelperConfiguration = typeof HelperConfiguration.Type;
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -78,17 +88,17 @@ function decodeResponse(line: Buffer): HelperResponse | undefined {
 
 /** A warm, bounded JSON-lines subprocess. Only one request may be outstanding. */
 export class HelperProcess {
-  private child?: ChildProcessWithoutNullStreams;
+  private child?: ChildProcessWithoutNullStreams | undefined;
   private generation = 0;
   private loaded = false;
-  private engineVersion?: string;
-  private loading?: Promise<void>;
-  private ready?: ReturnType<typeof deferred<void>>;
-  private result?: ReturnType<typeof deferred<HelperResponse>>;
-  private operation?: symbol;
-  private requestID?: string;
-  private progress?: (value: number) => void;
-  private timeout?: ReturnType<typeof setTimeout>;
+  private engineVersion?: string | undefined;
+  private loading?: Deferred.Deferred<void, InferenceError> | undefined;
+  private ready?: ReturnType<typeof deferred<void>> | undefined;
+  private result?: ReturnType<typeof deferred<HelperResponse>> | undefined;
+  private operation?: symbol | undefined;
+  private requestID?: string | undefined;
+  private progress?: ((value: number) => void) | undefined;
+  private timeout?: ReturnType<typeof setTimeout> | undefined;
   private readonly retiring = new Map<ChildProcessWithoutNullStreams, Promise<void>>();
   private stderrChunks: Buffer[] = [];
   private stderrBytes = 0;
@@ -105,74 +115,84 @@ export class HelperProcess {
       engineVersion: this.engineVersion,
     };
   }
-
-  async ensureLoaded(signal?: AbortSignal) {
-    checkCancellation(signal);
-    if (this.snapshot().loaded) return;
-    if (!this.loading) {
-      const loading = this.start();
-      this.loading = loading;
-      // A reset or replacement must not be undone by an old task's finalizer.
-      void loading
-        .finally(() => {
-          if (this.loading === loading) this.loading = undefined;
-        })
-        .catch(() => {});
-    }
-    const loading = this.loading;
-    const cancel = () => {
-      if (this.loading === loading) this.reset(new InferenceError("cancelled"));
-    };
-    signal?.addEventListener("abort", cancel, { once: true });
-    try {
-      await loading;
-      checkCancellation(signal);
-    } finally {
-      signal?.removeEventListener("abort", cancel);
-    }
+  ensureLoaded(signal?: AbortSignal): Effect.Effect<void, InferenceError> {
+    return Effect.gen({ self: this }, function* () {
+      yield* checkCancellation(signal);
+      if (this.snapshot().loaded) return;
+      if (!this.loading) {
+        // The start runs on its own fiber, shared by every caller that waits for this load.
+        const started = Deferred.makeUnsafe<void, InferenceError>();
+        this.loading = started;
+        yield* this.start().pipe(
+          Effect.exit,
+          Effect.flatMap((exit) => Deferred.done(started, exit)),
+          // A reset or replacement must not be undone by an old task's finalizer.
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (this.loading === started) this.loading = undefined;
+            }),
+          ),
+          Effect.forkDetach,
+        );
+      }
+      const loading = this.loading;
+      const cancel = () => {
+        if (this.loading === loading) this.reset(inferenceError("cancelled"));
+      };
+      yield* whileListening(
+        signal,
+        cancel,
+        Deferred.await(loading).pipe(Effect.andThen(checkCancellation(signal))),
+      );
+    });
   }
-
-  async request(
+  request(
     payload: object,
     id: string,
     timeout: number,
     onProgress?: (value: number) => void,
     signal?: AbortSignal,
-  ) {
-    checkCancellation(signal);
-    if (this.operation) throw new InferenceError("busy");
-    const line = JSON.stringify(payload) + "\n";
-    const operation = Symbol();
-    this.operation = operation;
-    const cancel = () => {
-      if (this.operation === operation) this.reset(new InferenceError("cancelled"));
-    };
-    signal?.addEventListener("abort", cancel, { once: true });
-    try {
-      await this.ensureLoaded(signal);
-      checkCancellation(signal);
-      const child = this.child;
-      if (this.operation !== operation || !child || !this.snapshot().loaded)
-        throw new InferenceError("cancelled");
-      const result = deferred<HelperResponse>();
-      this.result = result;
-      this.requestID = id;
-      this.progress = onProgress;
-      const current = this.generation;
-      this.setTimeout(timeout, `${this.configuration.name} inference timed out.`);
-      child.stdin.write(line, (error) => {
-        if (error) this.transportFailed(current, `Could not write to ${this.configuration.name}.`);
+  ): Effect.Effect<HelperResponse, InferenceError> {
+    return Effect.gen({ self: this }, function* () {
+      yield* checkCancellation(signal);
+      if (this.operation) return yield* inferenceError("busy");
+      const line = JSON.stringify(payload) + "\n";
+      const operation = Symbol();
+      this.operation = operation;
+      const cancel = () => {
+        if (this.operation === operation) this.reset(inferenceError("cancelled"));
+      };
+      const send = Effect.gen({ self: this }, function* () {
+        yield* this.ensureLoaded(signal);
+        yield* checkCancellation(signal);
+        const child = this.child;
+        if (this.operation !== operation || !child || !this.snapshot().loaded)
+          return yield* inferenceError("cancelled");
+        const result = deferred<HelperResponse>();
+        this.result = result;
+        this.requestID = id;
+        this.progress = onProgress;
+        const current = this.generation;
+        this.setTimeout(timeout, `${this.configuration.name} inference timed out.`);
+        child.stdin.write(line, (error) => {
+          if (error)
+            this.transportFailed(current, `Could not write to ${this.configuration.name}.`);
+        });
+        return yield* awaitInference(() => result.promise);
       });
-      return await result.promise;
-    } finally {
-      signal?.removeEventListener("abort", cancel);
-      if (this.operation === operation) this.operation = undefined;
-    }
+      return yield* whileListening(signal, cancel, send).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (this.operation === operation) this.operation = undefined;
+          }),
+        ),
+      );
+    });
   }
 
   /** Cancellation preserves helpers that are idle and warm. */
   cancel() {
-    if (this.operation || this.loading || this.ready) this.reset(new InferenceError("cancelled"));
+    if (this.operation || this.loading || this.ready) this.reset(inferenceError("cancelled"));
   }
 
   /** Evicts a protocol-corrupt helper without blocking on its exit. */
@@ -183,35 +203,50 @@ export class HelperProcess {
   private stderrSnapshot() {
     return new TextDecoder().decode(Buffer.concat(this.stderrChunks).subarray(-4096));
   }
-
-  async shutdown() {
-    this.reset(new InferenceError("cancelled"));
-    // Children retired by previous cancellation or protocol errors still belong
-    // to this supervisor and must exit before the server releases its archive.
-    await Promise.all(this.retiring.values());
+  shutdown(): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      this.reset(inferenceError("cancelled"));
+      // Children retired by previous cancellation or protocol errors still belong
+      // to this supervisor and must exit before the server releases its archive.
+      const exits = [...this.retiring.values()];
+      // The exit promises only resolve; a retired child always ends, by SIGKILL at the latest.
+      return awaitInference(() => Promise.all(exits)).pipe(Effect.ignore);
+    });
+  }
+  /// Check the assets, launch the helper and wait for its ready event.
+  private start(): Effect.Effect<void, InferenceError> {
+    return Effect.gen({ self: this }, function* () {
+      const configuration = this.configuration;
+      const startingGeneration = this.generation;
+      yield* attempt(() => access(configuration.executable, constants.X_OK)).pipe(
+        Effect.mapError(() =>
+          inferenceError(
+            "unavailable",
+            `${configuration.name} executable is missing: ${configuration.executable}`,
+          ),
+        ),
+      );
+      yield* attempt(() =>
+        Promise.all(configuration.requiredFiles.map((file) => access(file, constants.R_OK))),
+      ).pipe(
+        Effect.mapError(() =>
+          inferenceError(
+            "unavailable",
+            `${configuration.name} model files are missing or unreadable.`,
+          ),
+        ),
+      );
+      // Asset checks are asynchronous. A cancelled or replaced start cannot launch.
+      if (this.generation !== startingGeneration) return yield* inferenceError("cancelled");
+      const ready = this.launch();
+      return yield* awaitInference(() => ready);
+    });
   }
 
-  private async start() {
+  /// Spawn the helper and wire its streams. The Promise settles on its ready event, or rejects
+  /// with the InferenceError of the reset that ends it.
+  private launch(): Promise<void> {
     const configuration = this.configuration;
-    const startingGeneration = this.generation;
-    try {
-      await access(configuration.executable, constants.X_OK);
-    } catch {
-      throw new InferenceError(
-        "unavailable",
-        `${configuration.name} executable is missing: ${configuration.executable}`,
-      );
-    }
-    try {
-      await Promise.all(configuration.requiredFiles.map((file) => access(file, constants.R_OK)));
-    } catch {
-      throw new InferenceError(
-        "unavailable",
-        `${configuration.name} model files are missing or unreadable.`,
-      );
-    }
-    // Asset checks are asynchronous. A cancelled or replaced start cannot launch.
-    if (this.generation !== startingGeneration) throw new InferenceError("cancelled");
     const current = ++this.generation;
     this.loaded = false;
     this.engineVersion = undefined;
@@ -224,7 +259,7 @@ export class HelperProcess {
         shell: false,
       });
     } catch {
-      this.reset(new InferenceError("unavailable", `Could not launch ${configuration.name}.`));
+      this.reset(inferenceError("unavailable", `Could not launch ${configuration.name}.`));
       return ready.promise;
     }
     this.child = child;
@@ -297,7 +332,7 @@ export class HelperProcess {
     const response = decodeResponse(line);
     if (!response) {
       this.reset(
-        new InferenceError("invalidResponse", `${this.configuration.name} returned invalid JSON.`),
+        inferenceError("invalidResponse", `${this.configuration.name} returned invalid JSON.`),
       );
       return;
     }
@@ -340,7 +375,7 @@ export class HelperProcess {
           logWarn("helper_error_unknown_id", { helper: this.configuration.name });
           return;
         }
-        const failure = new InferenceError(
+        const failure = inferenceError(
           "unavailable",
           response.message ?? `${this.configuration.name} inference failed.`,
         );
@@ -362,7 +397,7 @@ export class HelperProcess {
       }
       default:
         this.reset(
-          new InferenceError(
+          inferenceError(
             "invalidResponse",
             `${this.configuration.name} returned an unknown event.`,
           ),
@@ -371,13 +406,13 @@ export class HelperProcess {
   }
 
   private transportFailed(current: number, message: string) {
-    if (this.generation === current) this.reset(new InferenceError("unavailable", message));
+    if (this.generation === current) this.reset(inferenceError("unavailable", message));
   }
 
   private setTimeout(seconds: number, message: string) {
     this.clearTimeout();
     this.timeout = setTimeout(
-      () => this.reset(new InferenceError("timeout", message)),
+      () => this.reset(inferenceError("timeout", message)),
       Math.max(0.001, seconds) * 1000,
     );
   }

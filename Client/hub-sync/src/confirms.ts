@@ -7,6 +7,7 @@ import { dirname } from "node:path";
 import type { Sha256 } from "../../../Hub/src/record.ts";
 import type { ChannelResult } from "./audio.ts";
 
+// StoredConfirm stays a TypeScript type: it uses the imported type Sha256.
 export type StoredConfirm = {
   recording_id: string;
   flac_sha256: Sha256 | null;
@@ -17,6 +18,7 @@ export type StoredConfirm = {
   hub: string;
 };
 
+// ConfirmedTexts stays a TypeScript type: it uses the imported type Sha256.
 export type ConfirmedTexts = { raw: Sha256 | null; clean: Sha256 | null };
 
 export class ConfirmStore {

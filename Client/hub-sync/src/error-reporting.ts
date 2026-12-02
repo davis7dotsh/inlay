@@ -11,16 +11,18 @@
 // must match the SDK's grammar, so the SDK never prints it. The caller exits with process.exit after
 // stopErrorReporting, so a request that GlitchTip holds open cannot keep the process alive past the 2 s cap.
 import { readFileSync } from "node:fs";
+import { Config, Data, Effect } from "effect";
 
 type Sdk = typeof import("@sentry/bun");
+// Options stays a TypeScript type: it uses the generic type `NonNullable<Parameters<Sdk["init"]>[0]>`.
 type Options = NonNullable<Parameters<Sdk["init"]>[0]>;
 
 export interface ErrorReportingOptions {
   /** The GlitchTip project, sent as the tag source. */
   readonly source: string;
   readonly log: (line: string) => void;
-  /** Returns the DSN text. It throws when there is none, and its message says why. */
-  readonly readDsn: () => string;
+  /** The DSN text. It fails with NoDsn when there is none, and its message says why. */
+  readonly readDsn: Effect.Effect<string, NoDsn>;
   /** Loads the SDK. A test passes a stub. */
   readonly load?: () => Promise<Sdk>;
   /** Replaces the HTTP transport. A test passes a stub. */
@@ -34,36 +36,39 @@ let sdk: Sdk | null = null;
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
-/** The DSN in a file, such as a mode-600 DSN file. */
-export const dsnFromFile = (file: string) => () => {
-  try {
-    return readFileSync(file, "utf8");
-  } catch (e) {
-    throw new Error(
-      `no DSN file at ${file} (${(e as NodeJS.ErrnoException).code ?? "unreadable"})`,
-    );
-  }
-};
+/** There is no DSN. The message says where the run looked. */
+export class NoDsn extends Data.TaggedError("NoDsn")<{ readonly message: string }> {}
 
-/** The DSN in an env var, else in the same name in a dotenv file such as ~/workspace/.env (envsync writes it). */
-export const dsnFromEnv =
-  (name: string, envFile: string, env: Record<string, string | undefined> = process.env) =>
-  () => {
-    const value = env[name]?.trim();
+/** The DSN in a file, such as a mode-600 DSN file. */
+export const dsnFromFile = (file: string) =>
+  Effect.try({
+    try: () => readFileSync(file, "utf8"),
+    catch: (e) =>
+      new NoDsn({
+        message: `no DSN file at ${file} (${(e as NodeJS.ErrnoException).code ?? "unreadable"})`,
+      }),
+  });
+
+/** The DSN in an env var (read through Config), else in the same name in a dotenv file such as
+ * ~/workspace/.env (envsync writes it). */
+export const dsnFromEnv = (name: string, envFile: string) =>
+  Effect.gen(function* () {
+    const value = (yield* Config.String(name).pipe(
+      Config.withDefault(""),
+      Effect.orElseSucceed(() => ""),
+    )).trim();
     if (value) return value;
-    let text = "";
-    try {
-      text = readFileSync(envFile, "utf8");
-    } catch {
-      throw new Error(`no ${name} in the environment, and no ${envFile}`);
-    }
+    const text = yield* Effect.try({
+      try: () => readFileSync(envFile, "utf8"),
+      catch: () => new NoDsn({ message: `no ${name} in the environment, and no ${envFile}` }),
+    });
     for (const line of text.split("\n").reverse()) {
       const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
       if (m?.[1] === name && m[2]!.trim() !== "")
         return m[2]!.trim().replace(/^(["'])(.*)\1$/, "$2");
     }
-    throw new Error(`no ${name} in the environment or in ${envFile}`);
-  };
+    return yield* new NoDsn({ message: `no ${name} in the environment or in ${envFile}` });
+  });
 
 // The DSN grammar of @sentry/core 11.15.0 (utils/dsn.js), with no secret and a numeric project id. A DSN that this
 // accepts never makes the SDK print "Invalid Sentry Dsn: <the DSN>".
@@ -126,36 +131,55 @@ function sdkOptions(s: Sdk, dsn: string, transport?: Options["transport"]): Opti
   };
 }
 
-/** Start the SDK for one source. Returns true when it is on. It never throws. */
-export async function startErrorReporting(o: ErrorReportingOptions): Promise<boolean> {
-  let text: string;
-  try {
-    text = o.readDsn();
-  } catch (e) {
-    o.log(`errors: off, ${e instanceof Error ? e.message : String(e)}`);
-    return false;
-  }
-  const dsn = parseDsn(text);
-  if (dsn === null) {
-    o.log("errors: off, the DSN is not valid");
-    return false;
-  }
-  try {
-    const s = await (o.load ?? (() => import("@sentry/bun")))();
-    const client = s.init(sdkOptions(s, dsn, o.transport));
-    if (client?.getDsn() === undefined) throw new Error("the SDK took no DSN");
-    s.setTag("source", o.source);
-    sdk = s;
-    o.log(`errors: on for ${o.source}`);
-    return true;
-  } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    o.log(
-      `errors: off, the SDK did not start: ${message.split(dsn).join("<dsn>").slice(0, MESSAGE_CAP)}`,
+/** The SDK did not start. */
+class SdkFailed extends Data.TaggedError("SdkFailed")<{ readonly message: string }> {}
+
+/** Start the SDK for one source. Returns true when it is on. It never fails. */
+export const startErrorReporting = (o: ErrorReportingOptions) =>
+  Effect.gen(function* () {
+    const text = yield* o.readDsn.pipe(
+      Effect.map((t): string | null => t),
+      Effect.catch((e) =>
+        Effect.sync(() => o.log(`errors: off, ${e.message}`)).pipe(Effect.as(null)),
+      ),
     );
-    return false;
-  }
-}
+    if (text === null) return false;
+    const dsn = parseDsn(text);
+    if (dsn === null) {
+      o.log("errors: off, the DSN is not valid");
+      return false;
+    }
+    const load = o.load ?? (() => import("@sentry/bun"));
+    return yield* Effect.tryPromise({
+      try: () => load(),
+      catch: (e) => new SdkFailed({ message: e instanceof Error ? e.message : String(e) }),
+    }).pipe(
+      Effect.flatMap((s) =>
+        Effect.try({
+          try: () => ({ s, client: s.init(sdkOptions(s, dsn, o.transport)) }),
+          catch: (e) => new SdkFailed({ message: e instanceof Error ? e.message : String(e) }),
+        }),
+      ),
+      Effect.flatMap(({ s, client }) =>
+        client?.getDsn() === undefined
+          ? Effect.fail(new SdkFailed({ message: "the SDK took no DSN" }))
+          : Effect.sync(() => {
+              s.setTag("source", o.source);
+              sdk = s;
+              o.log(`errors: on for ${o.source}`);
+              return true;
+            }),
+      ),
+      Effect.catch((e) =>
+        Effect.sync(() => {
+          o.log(
+            `errors: off, the SDK did not start: ${e.message.split(dsn).join("<dsn>").slice(0, MESSAGE_CAP)}`,
+          );
+          return false;
+        }),
+      ),
+    );
+  });
 
 /** Send an error that a handler caught and logged. `handler` names that handler, as a tag. It never throws. */
 export function reportError(error: unknown, handler: string): void {
@@ -167,18 +191,14 @@ export function reportError(error: unknown, handler: string): void {
   }
 }
 
-/** Flush and stop the SDK, waiting FLUSH_CAP_MS at most. Returns true when every event was sent. It never throws. */
-export async function stopErrorReporting(): Promise<boolean> {
+/** Flush and stop the SDK, waiting FLUSH_CAP_MS at most. Returns true when every event was sent. It never fails. */
+export const stopErrorReporting = Effect.suspend(() => {
   const s = sdk;
   sdk = null;
-  if (s === null) return false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const sent = await Promise.race([
-    s.close(FLUSH_CAP_MS).catch(() => false),
-    new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), FLUSH_CAP_MS);
-    }),
-  ]);
-  clearTimeout(timer);
-  return sent;
-}
+  if (s === null) return Effect.succeed(false);
+  return Effect.tryPromise(() => s.close(FLUSH_CAP_MS)).pipe(
+    Effect.timeoutOption(FLUSH_CAP_MS),
+    Effect.map((sent) => (sent._tag === "Some" ? sent.value : false)),
+    Effect.orElseSucceed(() => false),
+  );
+});

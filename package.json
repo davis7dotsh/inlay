@@ -16,8 +16,12 @@
     "check": "bun run --cwd Server typecheck && bun run generate:api --check --typescript-only"
   },
   "devDependencies": {
+    "@effect/tsgo": "0.73.4",
+    "@types/bun": "1.4.2",
+    "effect": "4.1.6",
     "oxlint": "1.85.0",
     "oxlint-tsgolint": "7.0.2003",
-    "prettier": "3.9.6"
+    "prettier": "3.9.6",
+    "typescript": "7.0.2"
   }
 }

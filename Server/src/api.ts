@@ -14,13 +14,17 @@ export type DictationBoundary = Schemas["DictationBoundary"];
 
 // Archive/request decoding fills the historical defaults represented as optional
 // wire properties. Internally every dictionary and preferences value is complete.
+// DictionaryEntry stays a TypeScript type: it uses the generic type `Required<Schemas["DictionaryEntry"]>`.
 export type DictionaryEntry = Required<Schemas["DictionaryEntry"]>;
+// DictionaryList stays a TypeScript type: it intersects `Omit<Schemas["DictionaryList"], "entries">`, which is not a struct of this file.
 export type DictionaryList = Omit<Schemas["DictionaryList"], "entries"> & {
   entries: DictionaryEntry[];
 };
+// PersonalDictionary stays a TypeScript type: it intersects `Omit<Schemas["PersonalDictionary"], "lists">`, which is not a struct of this file.
 export type PersonalDictionary = Omit<Schemas["PersonalDictionary"], "lists"> & {
   lists: DictionaryList[];
 };
+// ServerPreferences stays a TypeScript type: it intersects `Omit< Schemas["ServerPreferences"], "dictionary" | "proofreadingPrompt" | "deepgramSpeechEnabled" >`, which is not a struct of this file.
 export type ServerPreferences = Omit<
   Schemas["ServerPreferences"],
   "dictionary" | "proofreadingPrompt" | "deepgramSpeechEnabled"
@@ -29,6 +33,7 @@ export type ServerPreferences = Omit<
   proofreadingPrompt: string;
   deepgramSpeechEnabled: boolean;
 };
+// PreferencesSnapshot stays a TypeScript type: it intersects `Omit<Schemas["PreferencesSnapshot"], "preferences">`, which is not a struct of this file.
 export type PreferencesSnapshot = Omit<Schemas["PreferencesSnapshot"], "preferences"> & {
   preferences: ServerPreferences;
 };
@@ -61,16 +66,21 @@ export type WisprFlowDictionaryArchiveReceipt = Schemas["WisprFlowDictionaryArch
 export type ImportedSource = Schemas["ImportedSource"];
 // Fork: record snapshots omit deepgramSpeechEnabled so archives stay readable by servers
 // and clients that predate it; the Deepgram decision for a take is kept in memory.
+// RecordPreferences stays a TypeScript type: it uses the generic type `Omit<ServerPreferences, "deepgramSpeechEnabled">`.
 export type RecordPreferences = Omit<ServerPreferences, "deepgramSpeechEnabled">;
+// RecordSettings stays a TypeScript type: it intersects `Omit<PreferencesSnapshot, "preferences">`, which is not a struct of this file.
 export type RecordSettings = Omit<PreferencesSnapshot, "preferences"> & {
   preferences: RecordPreferences;
 };
+// GenerationRecord stays a TypeScript type: it intersects `Omit<Schemas["GenerationRecord"], "settings">`, which is not a struct of this file.
 export type GenerationRecord = Omit<Schemas["GenerationRecord"], "settings"> & {
   settings: RecordSettings;
 };
+// GenerationPage stays a TypeScript type: it intersects `Omit<Schemas["GenerationPage"], "items">`, which is not a struct of this file.
 export type GenerationPage = Omit<Schemas["GenerationPage"], "items"> & {
   items: GenerationRecord[];
 };
+// WisprFlowImportResult stays a TypeScript type: it intersects `Omit<Schemas["WisprFlowImportResult"], "record">`, which is not a struct of this file.
 export type WisprFlowImportResult = Omit<Schemas["WisprFlowImportResult"], "record"> & {
   record: GenerationRecord;
 };

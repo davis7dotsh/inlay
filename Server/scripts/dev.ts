@@ -2,7 +2,11 @@ import { randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { ConfigProvider, Effect } from "effect";
 import { isLoopbackHost, parseConfiguration, usage } from "../src/configuration.ts";
+
+// A developer launcher, outside the Effect port (preset/gate.json): it composes the child
+// server's environment from process.env and runs `bun --watch` on src/main.ts.
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(`bun run dev [server arguments]\n\n${usage}`);
@@ -52,7 +56,14 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
     TRANSCRIBER_SERVER_DATA_DIR: resolve(directory, "data"),
     TRANSCRIBER_DEV: "1",
   };
-  const configuration = await parseConfiguration(arguments_, environment);
+  const configuration = await Effect.runPromise(
+    parseConfiguration(arguments_).pipe(
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromEnvRecord(environment),
+      ),
+    ),
+  );
   const displayHost =
     process.env.TRANSCRIBER_DEV_DISPLAY_HOST ??
     (isLoopbackHost(configuration.host) ? "localhost" : configuration.host);

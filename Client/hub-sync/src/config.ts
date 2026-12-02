@@ -3,30 +3,43 @@
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { Effect, Schema } from "effect";
+import { attempt, jobError } from "../../../Hub/src/errors.ts";
 import type { HubTarget } from "./hub-client.ts";
 
+/// config.json: the hub addresses in the order to try, and the pin of the hub's key.
+const ConfigFile = Schema.Struct({ addresses: Schema.Array(Schema.String), pin: Schema.String });
+const isConfigFile = Schema.is(ConfigFile);
+
 /// hub and pin replace the configured addresses and pin for one run (live checks).
-export async function loadTarget(
+export const loadTarget = Effect.fn("loadTarget")(function* (
   configDir: string,
-  override: { hub?: string; pin?: string } = {},
-): Promise<HubTarget> {
-  const config: unknown = JSON.parse(await readFile(join(configDir, "config.json"), "utf8"));
-  if (
-    typeof config !== "object" ||
-    config === null ||
-    !("addresses" in config) ||
-    !Array.isArray(config.addresses) ||
-    !config.addresses.every((a) => typeof a === "string") ||
-    !("pin" in config) ||
-    typeof config.pin !== "string"
-  )
-    throw new Error("config.json must hold addresses (a list of URLs) and pin");
+  override: { hub?: string | undefined; pin?: string | undefined } = {},
+) {
+  const text = yield* attempt(() => readFile(join(configDir, "config.json"), "utf8"));
+  const config = yield* Effect.try({
+    try: (): unknown => JSON.parse(text),
+    catch: (e) => jobError(e instanceof Error ? e.message : String(e)),
+  });
+  if (!isConfigFile(config))
+    return yield* jobError("config.json must hold addresses (a list of URLs) and pin");
   const tokenPath = join(configDir, "token");
-  if (statSync(tokenPath).mode & 0o077) throw new Error(`${tokenPath} must be mode 600`);
-  const token = (await readFile(tokenPath, "utf8")).trim();
-  if (!token) throw new Error(`${tokenPath} is empty`);
-  const addresses: string[] = override.hub ? override.hub.split(",") : config.addresses;
+  const mode = yield* Effect.try({
+    try: () => statSync(tokenPath).mode,
+    catch: (cause) => jobError(cause instanceof Error ? cause.message : String(cause)),
+  });
+  if (mode & 0o077) return yield* jobError(`${tokenPath} must be mode 600`);
+  const token = (yield* attempt(() => readFile(tokenPath, "utf8"))).trim();
+  if (!token) return yield* jobError(`${tokenPath} is empty`);
+  const addresses: string[] = override.hub ? override.hub.split(",") : [...config.addresses];
   const pin = override.pin ?? config.pin;
-  if (!/^sha256\/[A-Za-z0-9+/]{43}=$/.test(pin)) throw new Error("the pin must be sha256/<base64>");
-  return { addresses, pin, token, ca: await readFile(join(configDir, "hub-cert.pem"), "utf8") };
-}
+  if (!/^sha256\/[A-Za-z0-9+/]{43}=$/.test(pin))
+    return yield* jobError("the pin must be sha256/<base64>");
+  const target: HubTarget = {
+    addresses,
+    pin,
+    token,
+    ca: yield* attempt(() => readFile(join(configDir, "hub-cert.pem"), "utf8")),
+  };
+  return target;
+});

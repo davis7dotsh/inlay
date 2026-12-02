@@ -1,0 +1,19 @@
+{
+  "lane": "effect",
+  "exclude": [
+    "Hub/viewer",
+    "scripts/archive",
+    "Hub/deploy/live-check.ts",
+    "Hub/deploy/viewer-check.ts",
+    "Server/src/lib/invariant.ts",
+    "Server/scripts/dev.ts"
+  ],
+  "reason": {
+    "Hub/viewer": "The hub viewer's browser page (plain JS, no React), served as static files; UI code is out of the Effect half of batch 1.3",
+    "scripts/archive": "The Python transcript archive and its local viewer page (plain browser JS); not TypeScript and not part of the Effect port",
+    "Hub/deploy/live-check.ts": "Operator check script run by hand against the deployed hub over ssh, not the async core; its throws and console lines stay",
+    "Hub/deploy/viewer-check.ts": "Operator check script run by hand on services-01 against a database copy, not the async core; it drives the ported viewer and hub through their fetch facades",
+    "Server/src/lib/invariant.ts": "The invariant() helper, copied from the stack-port invariant package as the port brief says; the one module that may throw, which the gate allows only at its package path",
+    "Server/scripts/dev.ts": "Developer launcher that composes the child server environment from process.env and runs bun --watch; not the async core. It calls the ported parseConfiguration through Effect.runPromise"
+  }
+}

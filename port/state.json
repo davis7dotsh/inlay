@@ -1,0 +1,126 @@
+{
+  "files": [
+    {
+      "file": "Client/hub-sync/scripts/snapshot-audio.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Client/hub-sync/src/archive.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Client/hub-sync/src/audio.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Client/hub-sync/src/config.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Client/hub-sync/src/confirms.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Client/hub-sync/src/delete-dry-run.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Client/hub-sync/src/error-reporting.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Client/hub-sync/src/hub-client.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Client/hub-sync/src/main.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Client/hub-sync/src/sync.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/deploy/live-check.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/deploy/viewer-check.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/backup.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/errors.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/export.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/hub.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/ids.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/insights.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/main.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/nas-status.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/record.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/search.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/share.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/store.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/tokens-cli.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/tokens.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/src/viewer.ts",
+      "state": "no-react"
+    },
+    {
+      "file": "Hub/viewer/app.js",
+      "state": "no-react"
+    },
+    {
+      "file": "scripts/archive/app.js",
+      "state": "no-react"
+    }
+  ],
+  "lanes": {
+    "effect": "React-era",
+    "ui": "Done"
+  },
+  "rule": "CLS-STATE-PKG",
+  "unit": "codecaine/utilities/transcriber (root)"
+}

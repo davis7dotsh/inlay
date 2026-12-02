@@ -12,11 +12,22 @@
 // Content-Security-Policy: default-src 'self'. Each route catches its own errors and answers 500, so a
 // viewer bug never stops the hub. It logs one line per request (time, listener, route, status) and
 // never a query or a text.
+// fetch is the one runner of a viewer request: it runs the request's Effect and turns its Exit
+// into a Response.
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { constants } from "node:fs";
 import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { HttpError } from "./errors.ts";
+import { Deferred, Effect, Exit, Schema } from "effect";
+import {
+  attempt,
+  codeOf,
+  describeFailure,
+  httpError,
+  httpFailure,
+  IoError,
+  type HttpError,
+} from "./errors.ts";
 import { insights, type Insights } from "./insights.ts";
 import { parseRecordingId, type Sha256 } from "./record.ts";
 import { search, snippet, tokens, type RecordingFilter } from "./search.ts";
@@ -77,39 +88,50 @@ export function openViewerDb(path: string): Database {
 }
 
 /// The filters of /api/records, parsed. Each one is absent or a known value.
-type Filters = {
-  source?: "transcriber" | "wispr-flow";
-  mode?: { kind: "none" } | { kind: "value"; value: string };
-  from?: string;
-  to?: string;
-  audio?: boolean;
-};
+const Filters = Schema.Struct({
+  source: Schema.mutableKey(Schema.optionalKey(Schema.Literals(["transcriber", "wispr-flow"]))),
+  mode: Schema.mutableKey(
+    Schema.optionalKey(
+      Schema.Union([
+        Schema.Struct({ kind: Schema.mutableKey(Schema.Literal("none")) }),
+        Schema.Struct({
+          kind: Schema.mutableKey(Schema.Literal("value")),
+          value: Schema.mutableKey(Schema.String),
+        }),
+      ]),
+    ),
+  ),
+  from: Schema.mutableKey(Schema.optionalKey(Schema.String)),
+  to: Schema.mutableKey(Schema.optionalKey(Schema.String)),
+  audio: Schema.mutableKey(Schema.optionalKey(Schema.Boolean)),
+});
+type Filters = typeof Filters.Type;
 
 const PARAMS = new Set(["q", "source", "mode", "from", "to", "audio", "page"]);
 const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-const badFilter = (message: string) => new HttpError(400, "bad_filter", message);
+const badFilter = (message: string) => httpError(400, "bad_filter", message);
 
 /// The UTC start of a day given as YYYY-MM-DD in the years 2000 to 2100, plus a number of days, as
 /// stored in recorded_at. The year bound keeps the result a 4-digit year that sorts as text.
-function dayStart(value: string, name: string, plusDays = 0): string {
+function dayStart(value: string, name: string, plusDays = 0): Effect.Effect<string, HttpError> {
   const m = DAY.exec(value);
   const [y, mo, d] = m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
   const time = new Date(Date.UTC(y, mo - 1, d));
   if (!m || time.getUTCFullYear() !== y || time.getUTCMonth() !== mo - 1 || time.getUTCDate() !== d)
-    throw badFilter(`${name} must be a date YYYY-MM-DD`);
+    return Effect.fail(badFilter(`${name} must be a date YYYY-MM-DD`));
   if (y < MIN_YEAR || y > MAX_YEAR)
-    throw badFilter(`${name} must be in the years ${MIN_YEAR} to ${MAX_YEAR}`);
-  return new Date(time.getTime() + plusDays * 86_400_000).toISOString();
+    return Effect.fail(badFilter(`${name} must be in the years ${MIN_YEAR} to ${MAX_YEAR}`));
+  return Effect.succeed(new Date(time.getTime() + plusDays * 86_400_000).toISOString());
 }
 
-function parseFilters(db: Database, params: URLSearchParams): Filters {
+const parseFilters = Effect.fn("parseFilters")(function* (db: Database, params: URLSearchParams) {
   for (const key of params.keys())
-    if (!PARAMS.has(key)) throw badFilter(`unknown parameter ${key.slice(0, 40)}`);
+    if (!PARAMS.has(key)) return yield* badFilter(`unknown parameter ${key.slice(0, 40)}`);
   const filters: Filters = {};
   const source = params.get("source") ?? "";
   if (source === "transcriber" || source === "wispr-flow") filters.source = source;
-  else if (source) throw badFilter("source must be transcriber or wispr-flow");
+  else if (source) return yield* badFilter("source must be transcriber or wispr-flow");
   const mode = params.get("mode") ?? "";
   if (mode === "none") filters.mode = { kind: "none" };
   else if (mode) {
@@ -117,18 +139,19 @@ function parseFilters(db: Database, params: URLSearchParams): Filters {
       .query<{ mode: string }, []>("select distinct mode from recordings where mode is not null")
       .all()
       .map((r) => r.mode);
-    if (!known.includes(mode)) throw badFilter(`mode must be none or one of ${known.join(", ")}`);
+    if (!known.includes(mode))
+      return yield* badFilter(`mode must be none or one of ${known.join(", ")}`);
     filters.mode = { kind: "value", value: mode };
   }
   const from = params.get("from") ?? "";
-  if (from) filters.from = dayStart(from, "from");
+  if (from) filters.from = yield* dayStart(from, "from");
   const to = params.get("to") ?? "";
-  if (to) filters.to = dayStart(to, "to", 1);
+  if (to) filters.to = yield* dayStart(to, "to", 1);
   const audio = params.get("audio") ?? "";
   if (audio === "1" || audio === "0") filters.audio = audio === "1";
-  else if (audio) throw badFilter("audio must be 1 or 0");
+  else if (audio) return yield* badFilter("audio must be 1 or 0");
   return filters;
-}
+});
 
 /// A Wispr Flow take: one with a Wispr Flow transcription, or a take with no mode and no
 /// transcription at all. Wispr Flow takes with empty text have no transcription row (importer.py
@@ -164,17 +187,18 @@ function filterSql(filters: Filters): RecordingFilter {
   return { where: where.length ? where.join(" and ") : "1", args };
 }
 
-type ListRow = {
-  recording_id: string;
-  recorded_at: string | null;
-  source: string;
-  mode: string | null;
-  status: string;
-  app: string | null;
-  duration_seconds: number | null;
-  has_audio: number;
-  text: string | null;
-};
+const ListRow = Schema.Struct({
+  recording_id: Schema.mutableKey(Schema.String),
+  recorded_at: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  source: Schema.mutableKey(Schema.String),
+  mode: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  status: Schema.mutableKey(Schema.String),
+  app: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  duration_seconds: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+  has_audio: Schema.mutableKey(Schema.Number),
+  text: Schema.mutableKey(Schema.NullOr(Schema.String)),
+});
+type ListRow = typeof ListRow.Type;
 
 /// The columns of one list row. text is the newest cleanup, or the newest raw text without one.
 const LIST_COLUMNS =
@@ -194,8 +218,16 @@ function listItem({ text, has_audio, ...row }: ListRow) {
 }
 
 /// The parts of a Range header that this server serves: one range of bytes.
-type Range =
-  { kind: "full" } | { kind: "part"; start: number; end: number } | { kind: "unsatisfiable" };
+const Range = Schema.Union([
+  Schema.Struct({ kind: Schema.mutableKey(Schema.Literal("full")) }),
+  Schema.Struct({
+    kind: Schema.mutableKey(Schema.Literal("part")),
+    start: Schema.mutableKey(Schema.Number),
+    end: Schema.mutableKey(Schema.Number),
+  }),
+  Schema.Struct({ kind: Schema.mutableKey(Schema.Literal("unsatisfiable")) }),
+]);
+type Range = typeof Range.Type;
 
 /// One range "bytes=a-b", "bytes=a-" or "bytes=-n". Any other header (several ranges, another
 /// unit, bad syntax) is ignored, as RFC 9110 allows, and the whole file is sent.
@@ -221,17 +253,17 @@ export function createViewer(config: ViewerConfig) {
   const { db } = config;
   let cached: { at: number; value: Insights } | null = null;
   /// The one insights run in progress. Requests that come during a run wait for it.
-  let running: Promise<{ at: number; value: Insights }> | null = null;
+  let running: Deferred.Deferred<{ at: number; value: Insights }> | null = null;
 
-  function records(url: URL) {
+  const records = Effect.fn("viewer.records")(function* (url: URL) {
     const params = url.searchParams;
-    const filter = filterSql(parseFilters(db, params));
+    const filter = filterSql(yield* parseFilters(db, params));
     const q = params.get("q")?.trim() ?? "";
     const pageText = params.get("page") ?? "1";
     const page = /^\d{1,6}$/.test(pageText) ? Number(pageText) : 0;
-    if (page < 1 || page > MAX_PAGE) throw badFilter(`page must be 1 to ${MAX_PAGE}`);
+    if (page < 1 || page > MAX_PAGE) return yield* badFilter(`page must be 1 to ${MAX_PAGE}`);
     if (q.length > MAX_Q_LENGTH || tokens(q).length > MAX_Q_WORDS)
-      throw new HttpError(
+      return yield* httpError(
         400,
         "q_too_long",
         `q must have at most ${MAX_Q_LENGTH} characters and ${MAX_Q_WORDS} words`,
@@ -269,15 +301,15 @@ export function createViewer(config: ViewerConfig) {
       )
       .all(WISPR, ...filter.args, PAGE_SIZE, (page - 1) * PAGE_SIZE);
     return json({ total, page, page_size: PAGE_SIZE, items: rows.map(listItem) });
-  }
+  });
 
-  function record(rawId: string) {
-    let id: string;
-    try {
-      id = parseRecordingId(decodeURIComponent(rawId));
-    } catch {
-      throw new HttpError(404, "not_found", "no recording has this id");
-    }
+  const notFound = () => httpError(404, "not_found", "no recording has this id");
+
+  const record = Effect.fn("viewer.record")(function* (rawId: string) {
+    const id = yield* Effect.try({
+      try: () => decodeURIComponent(rawId),
+      catch: notFound,
+    }).pipe(Effect.flatMap(parseRecordingId), Effect.mapError(notFound));
     const recording = db
       .query<Record<string, unknown>, [string, string]>(
         "select r.*," +
@@ -285,7 +317,7 @@ export function createViewer(config: ViewerConfig) {
           " from recordings r where r.recording_id = ?",
       )
       .get(WISPR, id);
-    if (!recording) throw new HttpError(404, "not_found", "no recording has this id");
+    if (!recording) return yield* notFound();
     const transcriptions = db
       .query<Record<string, unknown>, [string]>(
         "select transcription_id, recording_id, provider, model, model_version, settings," +
@@ -314,15 +346,16 @@ export function createViewer(config: ViewerConfig) {
         )
         .get(id) ?? null;
     return json({ recording, transcriptions, cleanups, audio, device });
-  }
+  });
 
-  async function audio(req: Request, sha: Sha256) {
+  const audio = Effect.fn("viewer.audio")(function* (req: Request, sha: Sha256) {
     const row = db
       .query<{ n: number }, [string]>("select 1 as n from audio where sha256 = ?")
       .get(sha);
-    if (!row) throw new HttpError(404, "no_audio", "no audio row has this sha256");
-    const artifact = await reader.open(sha);
-    if (!artifact) throw new HttpError(404, "not_on_share", "the FLAC is not on the share");
+    if (!row) return yield* httpError(404, "no_audio", "no audio row has this sha256");
+    const artifact = yield* reader.open(sha);
+    if (!artifact) return yield* httpError(404, "not_on_share", "the FLAC is not on the share");
+    const close = attempt(() => artifact.file.close());
     const range = parseRange(req.headers.get("range"), artifact.size);
     const headers: Record<string, string> = {
       ...BASE_HEADERS,
@@ -330,7 +363,7 @@ export function createViewer(config: ViewerConfig) {
       "Accept-Ranges": "bytes",
     };
     if (range.kind === "unsatisfiable") {
-      await artifact.file.close();
+      yield* close;
       return new Response(null, {
         status: 416,
         headers: { ...headers, "Content-Range": `bytes */${artifact.size}` },
@@ -341,102 +374,138 @@ export function createViewer(config: ViewerConfig) {
     if (range.kind === "part") headers["Content-Range"] = `bytes ${start}-${end}/${artifact.size}`;
     const status = range.kind === "part" ? 206 : 200;
     if (req.method === "HEAD" || artifact.size === 0) {
-      await artifact.file.close();
+      yield* close;
       return new Response(null, { status, headers });
     }
     return new Response(reader.stream(artifact, start, end), { status, headers });
-  }
+  });
 
-  async function insightsRoute() {
+  const insightsRoute = Effect.fn("viewer.insights")(function* () {
     const now = clock().getTime();
     if (!cached || now - cached.at > INSIGHTS_TTL_MS || now < cached.at) {
-      running ??= insights(db)
-        .then((value) => ({ at: now, value }))
-        .finally(() => (running = null));
-      cached = await running;
+      if (running === null) {
+        const run = Deferred.makeUnsafe<{ at: number; value: Insights }>();
+        running = run;
+        yield* insights(db).pipe(
+          Effect.map((value) => ({ at: now, value })),
+          Effect.exit,
+          Effect.flatMap((exit) => Deferred.done(run, exit)),
+          Effect.ensuring(Effect.sync(() => (running = null))),
+          Effect.forkDetach,
+        );
+      }
+      cached = yield* Deferred.await(running ?? Deferred.makeUnsafe());
     }
     return json({ computed_at: new Date(cached.at).toISOString(), ...cached.value });
-  }
+  });
 
-  /// A small regular file opened with READ_FLAGS, or null when there is none. It never follows a
-  /// link and never waits on a FIFO. The caller closes the handle.
-  async function openSmallFile(path: string, max: number, refuse: () => HttpError) {
-    let file: FileHandle;
-    try {
-      file = await open(path, READ_FLAGS);
-    } catch (error) {
-      if (error instanceof Error && "code" in error) {
-        if (error.code === "ENOENT") return null;
-        if (error.code === "ELOOP" || error.code === "ENXIO" || error.code === "EOPNOTSUPP")
-          throw refuse();
-      }
-      throw error;
-    }
-    const info = await file.stat().catch(async (error: unknown) => {
-      await file.close();
-      throw error;
+  /// A small regular file opened with READ_FLAGS, then used and closed, or null when there is
+  /// none. It never follows a link and never waits on a FIFO.
+  const withSmallFile = <A>(
+    path: string,
+    max: number,
+    refuse: () => HttpError,
+    use: (opened: {
+      file: FileHandle;
+      info: Awaited<ReturnType<FileHandle["stat"]>>;
+    }) => Effect.Effect<A, HttpError | IoError>,
+  ) =>
+    Effect.gen(function* () {
+      const file = yield* attempt(() => open(path, READ_FLAGS)).pipe(
+        Effect.map((f): FileHandle | null => f),
+        Effect.catch((error): Effect.Effect<FileHandle | null, HttpError | IoError> => {
+          const code = codeOf(error);
+          if (code === "ENOENT") return Effect.succeed(null);
+          if (code === "ELOOP" || code === "ENXIO" || code === "EOPNOTSUPP")
+            return Effect.fail(refuse());
+          return Effect.fail(error);
+        }),
+      );
+      if (file === null) return null;
+      const handle: FileHandle = file;
+      return yield* Effect.acquireUseRelease(
+        Effect.succeed(handle),
+        (f) =>
+          Effect.gen(function* () {
+            const info = yield* attempt(() => f.stat());
+            if (!info.isFile() || info.size > max) return yield* refuse();
+            return yield* use({ file: f, info });
+          }),
+        (f) => Effect.promise(() => f.close()),
+      );
     });
-    if (!info.isFile() || info.size > max) {
-      await file.close();
-      throw refuse();
-    }
-    return { file, info };
-  }
 
-  async function nas() {
+  const nas = Effect.fn("viewer.nas")(function* () {
     const refuse = () =>
-      new HttpError(500, "bad_status_file", "nas-status.json is not a small regular file");
-    const opened = await openSmallFile(config.nasStatusPath, MAX_STATUS_BYTES, refuse);
-    if (!opened)
-      return json({
+      httpError(500, "bad_status_file", "nas-status.json is not a small regular file");
+    const reply = yield* withSmallFile(
+      config.nasStatusPath,
+      MAX_STATUS_BYTES,
+      refuse,
+      ({ file, info }) =>
+        attempt(() => file.readFile("utf8")).pipe(
+          Effect.flatMap((text) =>
+            Effect.try({
+              try: (): unknown => JSON.parse(text),
+              catch: (cause) => new IoError({ cause }),
+            }),
+          ),
+          Effect.map((status) =>
+            json({ available: true, file_time: info.mtime.toISOString(), status }),
+          ),
+        ),
+    );
+    return (
+      reply ??
+      json({
         available: false,
         reason: "not_yet",
         message: "The NAS status job has not written nas-status.json yet.",
-      });
-    const { file, info } = opened;
-    try {
-      const status: unknown = JSON.parse(await file.readFile("utf8"));
-      return json({ available: true, file_time: info.mtime.toISOString(), status });
-    } finally {
-      await file.close();
-    }
-  }
+      })
+    );
+  });
 
-  async function staticFile(pathname: string) {
+  const staticFile = Effect.fn("viewer.staticFile")(function* (pathname: string) {
     const entry = STATIC.get(pathname);
     if (!entry) return null;
     const path = join(config.staticRoot, entry.file);
     const refuse = () =>
-      new HttpError(403, "link_refused", `${entry.file} is a link, not a file, or not in viewer/`);
+      httpError(403, "link_refused", `${entry.file} is a link, not a file, or not in viewer/`);
     // The viewer folder itself must be a real folder, not a link, or realpath below would
     // follow it and approve a file outside it.
-    const root = await lstat(config.staticRoot).catch(() => null);
-    if (!root) throw new HttpError(404, "not_found", `${entry.file} is not built yet`);
-    if (root.isSymbolicLink() || !root.isDirectory()) throw refuse();
-    const opened = await openSmallFile(path, MAX_STATIC_BYTES, refuse);
-    if (!opened) throw new HttpError(404, "not_found", `${entry.file} is not built yet`);
-    const { file, info } = opened;
-    try {
-      // The file must be the one in the real viewer folder: its real path is <viewer>/<name>,
-      // and the open handle is that same file.
-      const real = await realpath(path);
-      if (real !== join(await realpath(config.staticRoot), entry.file)) throw refuse();
-      const same = await stat(real);
-      if (same.dev !== info.dev || same.ino !== info.ino) throw refuse();
-      const bytes = await file.readFile();
-      return new Response(bytes, { headers: { ...BASE_HEADERS, "Content-Type": entry.type } });
-    } finally {
-      await file.close();
-    }
-  }
+    const root = yield* attempt(() => lstat(config.staticRoot)).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (!root) return yield* httpError(404, "not_found", `${entry.file} is not built yet`);
+    if (root.isSymbolicLink() || !root.isDirectory()) return yield* refuse();
+    const res = yield* withSmallFile<Response>(path, MAX_STATIC_BYTES, refuse, ({ file, info }) =>
+      Effect.gen(function* () {
+        // The file must be the one in the real viewer folder: its real path is <viewer>/<name>,
+        // and the open handle is that same file.
+        const real = yield* attempt(() => realpath(path));
+        const rootReal = yield* attempt(() => realpath(config.staticRoot));
+        if (real !== join(rootReal, entry.file)) return yield* refuse();
+        const same = yield* attempt(() => stat(real));
+        if (same.dev !== info.dev || same.ino !== info.ino) return yield* refuse();
+        const bytes = yield* attempt(() => file.readFile());
+        return new Response(bytes, { headers: { ...BASE_HEADERS, "Content-Type": entry.type } });
+      }),
+    );
+    if (!res) return yield* httpError(404, "not_found", `${entry.file} is not built yet`);
+    return res;
+  });
 
   /// The route of a request. It names the route in at before it runs it, so the log line of a
   /// failed request names the route too.
-  async function route(req: Request, url: URL, at: { name: string }): Promise<Response> {
+  function route(
+    req: Request,
+    url: URL,
+    at: { name: string },
+  ): Effect.Effect<Response, HttpError | IoError> {
     const { pathname } = url;
     if (req.method !== "GET" && req.method !== "HEAD") {
       at.name = "method";
-      return json({ error: "method" }, 405, { Allow: "GET, HEAD" });
+      return Effect.succeed(json({ error: "method" }, 405, { Allow: "GET, HEAD" }));
     }
     if (pathname === "/api/records") {
       at.name = "/api/records";
@@ -450,66 +519,71 @@ export function createViewer(config: ViewerConfig) {
     if (pathname.startsWith("/audio/")) {
       at.name = "/audio/:sha";
       const m = SHA_FLAC.exec(pathname);
-      if (!m) throw new HttpError(400, "bad_sha", "send /audio/<64 lowercase hex>.flac");
-      return await audio(req, m[1]! as Sha256);
+      if (!m) return Effect.fail(httpError(400, "bad_sha", "send /audio/<64 lowercase hex>.flac"));
+      return audio(req, m[1]! as Sha256);
     }
     if (pathname === "/api/insights") {
       at.name = "/api/insights";
-      return await insightsRoute();
+      return insightsRoute();
     }
     if (pathname === "/api/nas") {
       at.name = "/api/nas";
-      return await nas();
+      return nas();
     }
     if (STATIC.has(pathname)) at.name = pathname;
-    const file = await staticFile(pathname);
-    if (file) return file;
-    return json({ error: "not_found" }, 404);
+    return staticFile(pathname).pipe(
+      Effect.map((file) => file ?? json({ error: "not_found" }, 404)),
+    );
   }
 
-  async function fetch(req: Request): Promise<Response> {
-    const at = { name: "other" };
-    let res: Response;
-    try {
-      const url = new URL(req.url);
-      res = await route(req, url, at);
-    } catch (error) {
-      if (error instanceof HttpError) {
-        res = json({ error: error.code, message: error.message }, error.status, error.headers);
-      } else {
-        const code = error instanceof Error && "code" in error ? String(error.code) : "internal";
-        const message = error instanceof Error ? error.message.slice(0, 300) : "unknown";
-        process.stderr.write(
-          `${JSON.stringify({ time: clock().toISOString(), event: "error", listener: "viewer", route: at.name, code, message })}\n`,
+  /// One request, from its Effect's Exit to the Response and the log line.
+  const serve = (req: Request) =>
+    Effect.gen(function* () {
+      const at = { name: "other" };
+      const exit = yield* Effect.exit(Effect.suspend(() => route(req, new URL(req.url), at)));
+      let res: Response;
+      if (Exit.isSuccess(exit)) res = exit.value;
+      else {
+        const error = httpFailure(exit.cause);
+        if (error) {
+          res = json({ error: error.code, message: error.message }, error.status, error.headers);
+        } else {
+          const { code, message } = describeFailure(exit.cause);
+          process.stderr.write(
+            `${JSON.stringify({ time: clock().toISOString(), event: "error", listener: "viewer", route: at.name, code, message })}\n`,
+          );
+          res = json({ error: "internal" }, 500);
+        }
+      }
+      // A HEAD reply keeps the status and headers, and the Content-Length of the GET body, and
+      // drops the body. The audio route sets its own Content-Length and sends no body on HEAD.
+      if (req.method === "HEAD" && res.body) {
+        const full = res;
+        const headers = new Headers(full.headers);
+        const length = yield* attempt(() => full.arrayBuffer()).pipe(
+          Effect.map((body) => String(body.byteLength)),
+          Effect.orElseSucceed(() => null),
         );
-        res = json({ error: "internal" }, 500);
+        if (length === null) headers.delete("Content-Length");
+        else headers.set("Content-Length", length);
+        res = new Response(null, { status: full.status, headers });
       }
-    }
-    // A HEAD reply keeps the status and headers, and the Content-Length of the GET body, and
-    // drops the body. The audio route sets its own Content-Length and sends no body on HEAD.
-    if (req.method === "HEAD" && res.body) {
-      const headers = new Headers(res.headers);
-      try {
-        headers.set("Content-Length", String((await res.arrayBuffer()).byteLength));
-      } catch {
-        headers.delete("Content-Length");
-      }
-      res = new Response(null, { status: res.status, headers });
-    }
-    try {
-      log(
-        JSON.stringify({
-          time: clock().toISOString(),
-          listener: "viewer",
-          route: `${req.method.slice(0, 10)} ${at.name}`,
-          status: res.status,
-        }),
-      );
-    } catch {
+      const status = res.status;
       // A failed log line never fails the request.
-    }
-    return res;
-  }
+      yield* Effect.sync(() =>
+        log(
+          JSON.stringify({
+            time: clock().toISOString(),
+            listener: "viewer",
+            route: `${req.method.slice(0, 10)} ${at.name}`,
+            status,
+          }),
+        ),
+      ).pipe(Effect.ignoreCause);
+      return res;
+    });
+
+  const fetch = (req: Request): Promise<Response> => Effect.runPromise(serve(req));
 
   return { fetch };
 }

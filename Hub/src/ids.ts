@@ -1,6 +1,8 @@
 // The derived keys of the transcripts database. A port of importer.py (transcripts-nas/import), so an
 // imported record and a later sync of the same take get the same IDs. Never change NS or the name forms.
 import { createHash } from "node:crypto";
+import { Effect } from "effect";
+import { FormError } from "./errors.ts";
 
 const NAMESPACE_URL = "6ba7b811-9dad-11d1-80b4-00c04fd430c8";
 
@@ -35,7 +37,7 @@ const ISO =
 /// importer.py stamp(): UTC, milliseconds, "Z" (2026-03-01T20:33:44.168Z). Input forms include
 /// 2026-11-10T21:11:53Z and 2026-03-01 20:33:44.168 +00:00. A time without a zone is UTC.
 /// It refuses a time that has sub-millisecond digits, as the importer does.
-export function stamp(value: string | null | undefined): string | null {
+export const stamp = Effect.fn("stamp")(function* (value: string | null | undefined) {
   if (!value) return null;
   const text = value
     .replaceAll(" Z", "+00:00")
@@ -43,10 +45,11 @@ export function stamp(value: string | null | undefined): string | null {
     .replaceAll(" -", "-")
     .replaceAll("Z", "+00:00");
   const m = ISO.exec(text);
-  if (!m) throw new Error(`not an ISO 8601 time: ${value}`);
+  if (!m) return yield* new FormError({ message: `not an ISO 8601 time: ${value}` });
   const [, y, mo, d, h = "0", mi = "0", s = "0", frac = "", sign, oh = "0", om = "0", os = "0"] = m;
   const micros = Number(frac.padEnd(6, "0").slice(0, 6));
-  if (micros % 1000) throw new Error(`sub-millisecond time would be lost: ${value}`);
+  if (micros % 1000)
+    return yield* new FormError({ message: `sub-millisecond time would be lost: ${value}` });
   const local = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s));
   const check = new Date(local);
   if (
@@ -56,27 +59,33 @@ export function stamp(value: string | null | undefined): string | null {
     check.getUTCMinutes() !== Number(mi) ||
     check.getUTCSeconds() !== Number(s)
   )
-    throw new Error(`not a valid time: ${value}`);
+    return yield* new FormError({ message: `not a valid time: ${value}` });
   const offset = sign
     ? (sign === "-" ? -1 : 1) * ((Number(oh) * 60 + Number(om)) * 60 + Number(os))
     : 0;
   return new Date(local - offset * 1000 + micros / 1000).toISOString();
-}
+});
 
 /// Python json.dumps(value, sort_keys=True, ensure_ascii=False): the form importer.py stores in
 /// transcriptions.settings, with ", " and ": " between items.
-export function pythonJson(value: unknown): string {
-  if (value === null || typeof value === "boolean" || typeof value === "string")
-    return JSON.stringify(value);
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new Error("settings hold a number JSON cannot carry");
-    return Number.isInteger(value) && !Object.is(value, -0) ? String(value) : JSON.stringify(value);
-  }
-  if (Array.isArray(value)) return `[${value.map(pythonJson).join(", ")}]`;
-  if (typeof value === "object")
-    return `{${Object.keys(value)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}: ${pythonJson((value as Record<string, unknown>)[k])}`)
-      .join(", ")}}`;
-  throw new Error("settings hold a value JSON cannot carry");
-}
+export const pythonJson = (value: unknown): Effect.Effect<string, FormError> =>
+  Effect.suspend(() => {
+    if (value === null || typeof value === "boolean" || typeof value === "string")
+      return Effect.succeed(JSON.stringify(value));
+    if (typeof value === "number") {
+      if (!Number.isFinite(value))
+        return Effect.fail(new FormError({ message: "settings hold a number JSON cannot carry" }));
+      return Effect.succeed(
+        Number.isInteger(value) && !Object.is(value, -0) ? String(value) : JSON.stringify(value),
+      );
+    }
+    if (Array.isArray(value))
+      return Effect.forEach(value, pythonJson).pipe(Effect.map((items) => `[${items.join(", ")}]`));
+    if (typeof value === "object") {
+      const record = value as Record<string, unknown>;
+      return Effect.forEach(Object.keys(record).sort(), (k) =>
+        pythonJson(record[k]).pipe(Effect.map((v) => `${JSON.stringify(k)}: ${v}`)),
+      ).pipe(Effect.map((items) => `{${items.join(", ")}}`));
+    }
+    return Effect.fail(new FormError({ message: "settings hold a value JSON cannot carry" }));
+  });

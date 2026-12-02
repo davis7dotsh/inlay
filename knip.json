@@ -1,0 +1,30 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "ignore": ["Server/src/generated/**"],
+  "ignoreDependencies": ["@effect/language-service"],
+  "workspaces": {
+    ".": {
+      "entry": [],
+      "project": []
+    },
+    "Server": {
+      "entry": ["src/main.ts", "scripts/*.ts"],
+      "project": ["src/**/*.ts", "scripts/**/*.ts"]
+    },
+    "Hub": {
+      "entry": [
+        "src/main.ts",
+        "src/backup.ts",
+        "src/export.ts",
+        "src/nas-status.ts",
+        "src/tokens-cli.ts",
+        "deploy/*.ts"
+      ],
+      "project": ["src/**/*.ts", "deploy/**/*.ts"]
+    },
+    "Client/hub-sync": {
+      "entry": ["src/main.ts", "scripts/*.ts"],
+      "project": ["src/**/*.ts", "scripts/**/*.ts"]
+    }
+  }
+}

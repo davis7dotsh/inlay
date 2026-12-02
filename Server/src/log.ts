@@ -1,7 +1,12 @@
-import { ServiceError } from "./errors.ts";
+import { Schema } from "effect";
+import { IoError, ServiceError } from "./errors.ts";
 import { InferenceError } from "./inference/inference-error.ts";
 
-export type LogFields = Record<string, string | number | boolean | null | undefined>;
+export const LogFields = Schema.Record(
+  Schema.String,
+  Schema.mutableKey(Schema.NullishOr(Schema.Union([Schema.String, Schema.Number, Schema.Boolean]))),
+);
+export type LogFields = typeof LogFields.Type;
 
 const truncate = (value: string, limit: number) =>
   value.length > limit ? `${value.slice(0, limit)}…` : value;
@@ -14,6 +19,8 @@ function write(level: string, event: string, fields: LogFields, error?: unknown)
   };
   for (const [key, value] of Object.entries(fields))
     if (value !== undefined) line[key] = typeof value === "string" ? truncate(value, 4096) : value;
+  // An IoError logs as the error it wraps.
+  if (error instanceof IoError) error = error.cause;
   if (error !== undefined) {
     if (error instanceof ServiceError) {
       line.errorCode = error.code;

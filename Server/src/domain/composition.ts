@@ -22,7 +22,11 @@ export function composeDictation(formatted: FormattedDictation, previous?: Dicta
     const needsParagraph =
       previous?.boundary === "paragraph" || (previous !== undefined && previous.preview.length > 0);
     const boundary = carried?.boundary ?? (needsParagraph ? "paragraph" : "none");
-    const continuation: DictationContinuation = { list: formatted.context, preview, boundary };
+    const continuation: DictationContinuation = {
+      ...(formatted.context !== undefined ? { list: formatted.context } : {}),
+      preview,
+      boundary,
+    };
     return { insertion: "", preview, continuation };
   }
   const continuing = formatted.continuesPreviousList && previous !== undefined;
@@ -49,7 +53,11 @@ export function composeDictation(formatted: FormattedDictation, previous?: Dicta
   const suffix = formatted.endsWithList || formatted.context !== undefined ? "" : " ";
   const boundary =
     formatted.context !== undefined ? "line" : formatted.endsWithList ? "paragraph" : "none";
-  const continuation: DictationContinuation = { list: formatted.context, preview, boundary };
+  const continuation: DictationContinuation = {
+    ...(formatted.context !== undefined ? { list: formatted.context } : {}),
+    preview,
+    boundary,
+  };
   return { insertion: separator + body + suffix, preview, continuation };
 }
 

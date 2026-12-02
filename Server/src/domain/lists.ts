@@ -1,32 +1,56 @@
 import type { ListControlSpan, SpokenListContext } from "../api.ts";
+import { Schema } from "effect";
 
+// FormattedDictation stays a TypeScript type: it uses the imported type SpokenListContext.
 export interface FormattedDictation {
   text: string;
-  context?: SpokenListContext;
+  context?: SpokenListContext | undefined;
   containsList: boolean;
   endsWithList: boolean;
   continuesPreviousList: boolean;
   endedList: boolean;
   isControlOnly: boolean;
   consumedControls: ListControlSpan[];
-  formattingRejectionReason?: string;
+  formattingRejectionReason?: string | undefined;
 }
 
 type Style = SpokenListContext["style"];
-type Range = { start: number; end: number };
-type Marker = { kind: "number"; number: number } | { kind: "next" | "bullet" };
+const Range = Schema.Struct({
+  start: Schema.mutableKey(Schema.Number),
+  end: Schema.mutableKey(Schema.Number),
+});
+type Range = typeof Range.Type;
+const Marker = Schema.Union([
+  Schema.Struct({
+    kind: Schema.mutableKey(Schema.Literal("number")),
+    number: Schema.mutableKey(Schema.Number),
+  }),
+  Schema.Struct({ kind: Schema.mutableKey(Schema.Literals(["next", "bullet"])) }),
+]);
+type Marker = typeof Marker.Type;
+// Action stays a TypeScript type: it uses Style, which stays a TypeScript type.
 type Action =
-  { kind: "item"; marker: Marker } | { kind: "start" | "resume"; style?: Style } | { kind: "end" };
-type Evidence =
-  | "explicit"
-  | "numeric"
-  | "series"
-  | "unanchoredSeries"
-  | "inlineSeries"
-  | "copularSeries"
-  | "contextOnly";
+  | { kind: "item"; marker: Marker }
+  | { kind: "start" | "resume"; style?: Style | undefined }
+  | { kind: "end" };
+const Evidence = Schema.Literals([
+  "explicit",
+  "numeric",
+  "series",
+  "unanchoredSeries",
+  "inlineSeries",
+  "copularSeries",
+  "contextOnly",
+]);
+type Evidence = typeof Evidence.Type;
+// Event stays a TypeScript type: it uses Action, which stays a TypeScript type.
 type Event = { range: Range; action: Action; evidence: Evidence };
-type Token = { value: string; range: Range };
+const Token = Schema.Struct({
+  value: Schema.mutableKey(Schema.String),
+  range: Schema.mutableKey(Range),
+});
+type Token = typeof Token.Type;
+// Match stays a TypeScript type: it uses Action, which stays a TypeScript type.
 type Match = { end: number; action: Action; evidence: Evidence };
 const letter = (value: string) => /\p{L}/u.test(value);
 const numeric = (value: string) => /\p{N}/u.test(value);

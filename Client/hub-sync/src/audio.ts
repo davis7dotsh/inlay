@@ -3,32 +3,41 @@
 // records, per take, which extra channels hold audio that channel 0 does not: a channel that is
 // neither a copy of channel 0 nor silent (every sample byte zero).
 import { createHash } from "node:crypto";
-import { open, readFile } from "node:fs/promises";
+import { open, readFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
+import { Effect, Schema } from "effect";
+import { attempt, jobError, type JobError } from "../../../Hub/src/errors.ts";
 import type { Sha256 } from "../../../Hub/src/record.ts";
 
-export type WavLayout = {
-  channels: number;
-  sampleRate: number;
-  blockAlign: number; // bytes per frame, all channels
-  dataOffset: number;
-  dataBytes: number;
-};
+export const WavLayout = Schema.Struct({
+  channels: Schema.mutableKey(Schema.Number),
+  sampleRate: Schema.mutableKey(Schema.Number),
+  blockAlign: Schema.mutableKey(Schema.Number),
+  dataOffset: Schema.mutableKey(Schema.Number),
+  dataBytes: Schema.mutableKey(Schema.Number),
+});
+export type WavLayout = typeof WavLayout.Type;
 
 /// differing: extra channels that are neither a copy of channel 0 nor silent. Empty: the mono FLAC
 /// keeps all of the audio. silent: extra channels whose sample bytes are all zero.
-export type ChannelResult = { channels: number; differing: number[]; silent: number[] };
+export const ChannelResult = Schema.Struct({
+  channels: Schema.mutableKey(Schema.Number),
+  differing: Schema.mutableKey(Schema.mutable(Schema.Array(Schema.Number))),
+  silent: Schema.mutableKey(Schema.mutable(Schema.Array(Schema.Number))),
+});
+export type ChannelResult = typeof ChannelResult.Type;
 
 /// What one streaming pass over the WAV learns: its layout, its SHA-256 and its channel result.
+// WavScan stays a TypeScript type: it uses the imported type Sha256.
 export type WavScan = { layout: WavLayout; sha256: Sha256; bytes: number; channels: ChannelResult };
 
 const HEADER_READ = 64 * 1024;
 
 /// Parse the RIFF chunks up to the data chunk. Works for PCM, float and WAVE_FORMAT_EXTENSIBLE.
-export function parseWavHeader(head: Uint8Array): WavLayout {
+export function parseWavHeader(head: Uint8Array): Effect.Effect<WavLayout, JobError> {
   const b = Buffer.from(head.buffer, head.byteOffset, head.byteLength);
   if (b.toString("ascii", 0, 4) !== "RIFF" || b.toString("ascii", 8, 12) !== "WAVE")
-    throw new Error("not a RIFF WAVE file");
+    return Effect.fail(jobError("not a RIFF WAVE file"));
   let fmt: Omit<WavLayout, "dataOffset" | "dataBytes"> | null = null;
   for (let at = 12; at + 8 <= b.length;) {
     const id = b.toString("ascii", at, at + 4);
@@ -40,24 +49,30 @@ export function parseWavHeader(head: Uint8Array): WavLayout {
         blockAlign: b.readUInt16LE(at + 20),
       };
     } else if (id === "data") {
-      if (!fmt) throw new Error("the data chunk comes before the fmt chunk");
+      if (!fmt) return Effect.fail(jobError("the data chunk comes before the fmt chunk"));
       if (fmt.channels < 1 || fmt.blockAlign % fmt.channels !== 0)
-        throw new Error("the fmt chunk has an odd channel layout");
-      return { ...fmt, dataOffset: at + 8, dataBytes: size };
+        return Effect.fail(jobError("the fmt chunk has an odd channel layout"));
+      return Effect.succeed({ ...fmt, dataOffset: at + 8, dataBytes: size });
     }
     at += 8 + size + (size & 1);
   }
-  throw new Error("no data chunk in the first 64 KB");
+  return Effect.fail(jobError("no data chunk in the first 64 KB"));
 }
 
 /// One pass over the file: hash every byte, and compare each extra channel with channel 0 byte for
 /// byte, frame by frame. Stops comparing once every extra channel is known to differ and to hold sound.
-export async function scanWav(path: string): Promise<WavScan> {
-  const file = await open(path, "r");
-  try {
+export const scanWav = (path: string) =>
+  Effect.acquireUseRelease(
+    attempt(() => open(path, "r")),
+    (file) => scanOpen(file),
+    (file) => Effect.promise(() => file.close()),
+  );
+
+const scanOpen = Effect.fn("scanWav")(function* (file: FileHandle) {
+  {
     const head = new Uint8Array(HEADER_READ);
-    const { bytesRead } = await file.read(head, 0, HEADER_READ, 0);
-    const layout = parseWavHeader(head.subarray(0, bytesRead));
+    const { bytesRead } = yield* attempt(() => file.read(head, 0, HEADER_READ, 0));
+    const layout = yield* parseWavHeader(head.subarray(0, bytesRead));
     const { channels, blockAlign, dataOffset } = layout;
     const sampleBytes = blockAlign / channels;
     const dataEnd = dataOffset + layout.dataBytes;
@@ -76,7 +91,7 @@ export async function scanWav(path: string): Promise<WavScan> {
       let got = 0;
       const want = Math.min(chunk.length, limit - position);
       while (got < want) {
-        const r = await file.read(chunk, got, want - got, position + got);
+        const r = yield* attempt(() => file.read(chunk, got, want - got, position + got));
         if (r.bytesRead === 0) break;
         got += r.bytesRead;
       }
@@ -98,7 +113,7 @@ export async function scanWav(path: string): Promise<WavScan> {
       }
       position += got;
     }
-    return {
+    const scan: WavScan = {
       layout,
       sha256: hash.digest("hex") as Sha256, // a SHA-256 hex digest by construction
       bytes: position,
@@ -108,10 +123,9 @@ export async function scanWav(path: string): Promise<WavScan> {
         silent: sound.flatMap((s, c) => (c > 0 && !s ? [c] : [])),
       },
     };
-  } finally {
-    await file.close();
+    return scan;
   }
-}
+});
 
 /// afconvert's FLAC encoder writes 4608-frame blocks. For a WAV shorter than one block it writes a
 /// file with no "fLaC" header and no audio, so a short WAV gets 192-frame blocks. Below 192 frames
@@ -121,17 +135,24 @@ const SHORT_BLOCK = 192;
 
 /// Convert the WAV to a mono FLAC (channel 0, same rate, 24-bit for a float source) in tempDir.
 /// frames: the WAV's frame count, which picks the block size.
-export async function monoFlac(wav: string, tempDir: string, frames: number): Promise<Uint8Array> {
+export const monoFlac = Effect.fn("monoFlac")(function* (
+  wav: string,
+  tempDir: string,
+  frames: number,
+) {
   const out = join(tempDir, "take.flac");
   const format = frames < DEFAULT_BLOCK ? `flac#${SHORT_BLOCK}` : "flac";
-  const p = Bun.spawn(["/usr/bin/afconvert", "-f", "flac", "-d", format, "-c", "1", wav, out], {
-    stdout: "ignore",
-    stderr: "pipe",
+  const { err, code } = yield* attempt(async () => {
+    const p = Bun.spawn(["/usr/bin/afconvert", "-f", "flac", "-d", format, "-c", "1", wav, out], {
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const err = await new Response(p.stderr).text();
+    return { err, code: await p.exited };
   });
-  const err = await new Response(p.stderr).text();
-  if ((await p.exited) !== 0) throw new Error(`afconvert failed: ${err.trim().slice(0, 300)}`);
-  const flac = new Uint8Array(await readFile(out));
+  if (code !== 0) return yield* jobError(`afconvert failed: ${err.trim().slice(0, 300)}`);
+  const flac = new Uint8Array(yield* attempt(() => readFile(out)));
   if (Buffer.from(flac.subarray(0, 4)).toString("latin1") !== "fLaC")
-    throw new Error(`afconvert wrote no FLAC for a WAV of ${frames} frames`);
+    return yield* jobError(`afconvert wrote no FLAC for a WAV of ${frames} frames`);
   return flac;
-}
+});

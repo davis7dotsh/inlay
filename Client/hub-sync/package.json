@@ -8,9 +8,11 @@
   },
   "devDependencies": {
     "@types/bun": "1.4.2",
-    "typescript": "5.9.3"
+    "typescript": "7.0.2"
   },
   "dependencies": {
-    "@sentry/bun": "11.15.0"
+    "@effect/platform-bun": "4.1.6",
+    "@sentry/bun": "11.15.0",
+    "effect": "4.1.6"
   }
 }

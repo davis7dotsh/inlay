@@ -26,6 +26,10 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
+import { BunRuntime } from "@effect/platform-bun";
+import { Cause, Effect, Exit } from "effect";
+import { defaultTeardown, type Teardown } from "effect/Runtime";
+import { messageOf } from "../../../Hub/src/errors.ts";
 import { stamp } from "../../../Hub/src/ids.ts";
 import { loadTarget } from "./config.ts";
 import { ConfirmStore } from "./confirms.ts";
@@ -66,27 +70,44 @@ function log(line: Record<string, unknown>) {
   process.stdout.write(text);
 }
 
-// Flush the SDK, then exit with the run's code.
-async function exit(code: number): Promise<never> {
-  await stopErrorReporting();
-  process.exit(code);
-}
+/// The confirm store for the scope of one run, closed after it.
+const withStore = <A, E>(use: (store: ConfirmStore) => Effect.Effect<A, E>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => new ConfirmStore(values.state)),
+    use,
+    (store) => Effect.sync(() => store.close()),
+  );
 
-await startErrorReporting({
-  source: "transcriber-hub-sync",
-  log: (line) => log({ event: "errors", detail: line }),
-  readDsn: dsnFromEnv("GLITCHTIP_DSN_TRANSCRIBER_HUB_SYNC", join(home, "workspace", ".env")),
-});
+/// Write the delete dry run's report. One descriptor for the mode and the write: O_NOFOLLOW refuses
+/// a symlink at --out, and fchmod makes an existing report owner-only (it fails on a file another
+/// user owns) before the truncate, so a refused file keeps its contents.
+const writeReport = (out: string, report: string) =>
+  Effect.sync(() => mkdirSync(dirname(out), { recursive: true, mode: 0o700 })).pipe(
+    Effect.andThen(
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
+          openSync(out, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600),
+        ),
+        (fd) =>
+          Effect.sync(() => {
+            fchmodSync(fd, 0o600);
+            ftruncateSync(fd, 0); // only after fchmod passed, so a refused file keeps its contents
+            writeFileSync(fd, report);
+          }),
+        (fd) => Effect.sync(() => closeSync(fd)),
+      ),
+    ),
+  );
 
-try {
-  if (values.since) stamp(values.since); // refuse a bad time before anything else
-  if (values.hub) assertHttps(values.hub.split(",")); // refuse an http override before the config is read
-  const target = await loadTarget(values.config, { hub: values.hub, pin: values.pin });
-  assertHttps(target.addresses); // before anything is read or sent
-  const store = new ConfirmStore(values.state);
+/// The run, ending with its exit code: 0 when it finished, 75 when it stopped early.
+const run = Effect.gen(function* () {
+  if (values.since) yield* stamp(values.since); // refuse a bad time before anything else
+  if (values.hub) yield* assertHttps(values.hub.split(",")); // refuse an http override before the config is read
+  const target = yield* loadTarget(values.config, { hub: values.hub, pin: values.pin });
+  yield* assertHttps(target.addresses); // before anything is read or sent
   if (values["delete-dry-run"]) {
-    const result = await deleteDryRun({ archiveRoot: values.archive, store, target }).finally(() =>
-      store.close(),
+    const result = yield* withStore((store) =>
+      deleteDryRun({ archiveRoot: values.archive, store, target }),
     );
     const out =
       values.out ??
@@ -95,46 +116,59 @@ try {
         ".local/state/transcriber-hub-client",
         `delete-dry-run-${new Date().toISOString().replaceAll(":", "")}.json`,
       );
-    mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
-    // One descriptor for the mode and the write: O_NOFOLLOW refuses a symlink at --out, and
-    // fchmod makes an existing report owner-only (it fails on a file another user owns) before the
-    // truncate, so a refused file keeps its contents.
-    const fd = openSync(out, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-    try {
-      fchmodSync(fd, 0o600);
-      ftruncateSync(fd, 0); // only after fchmod passed, so a refused file keeps its contents
-      writeFileSync(
-        fd,
-        `${JSON.stringify({ generated_at: new Date().toISOString(), ...result }, null, 1)}\n`,
-      );
-    } finally {
-      closeSync(fd);
-    }
+    yield* writeReport(
+      out,
+      `${JSON.stringify({ generated_at: new Date().toISOString(), ...result }, null, 1)}\n`,
+    );
     const { entries, ...summary } = result;
     log({ event: "delete_dry_run", ...summary, records: entries.length, out });
-    await exit(result.stopped ? 75 : 0);
+    return result.stopped ? 75 : 0;
   }
-  const summary = await runSync({
-    archiveRoot: values.archive,
-    store,
-    target,
-    since: values.since ?? null,
-    only: values.only ?? null,
-    dryRun: values["dry-run"],
-    log,
-  }).finally(() => store.close());
+  const summary = yield* withStore((store) =>
+    runSync({
+      archiveRoot: values.archive,
+      store,
+      target,
+      since: values.since ?? null,
+      only: values.only ?? null,
+      dryRun: values["dry-run"],
+      log,
+    }),
+  );
   log({
     ...summary,
     since: values.since ?? null,
     only: values.only ?? null,
     dry_run: values["dry-run"],
   });
-  await exit(summary.stopped ? 75 : 0);
-} catch (error) {
-  log({
-    event: "run",
-    error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+  return summary.stopped ? 75 : 0;
+});
+
+/// The job's one runner: start error reporting, run, report a failure (a log line and GlitchTip),
+/// flush the SDK, then exit with the run's code.
+const program = Effect.gen(function* () {
+  yield* startErrorReporting({
+    source: "transcriber-hub-sync",
+    log: (line) => log({ event: "errors", detail: line }),
+    readDsn: dsnFromEnv("GLITCHTIP_DSN_TRANSCRIBER_HUB_SYNC", join(home, "workspace", ".env")),
   });
-  reportError(error, "run");
-  await exit(1);
-}
+  const code = yield* run.pipe(
+    Effect.catchCause((cause) =>
+      Effect.sync(() => {
+        const error = Cause.squash(cause);
+        log({ event: "run", error: messageOf(error).slice(0, 300) });
+        reportError(error, "run");
+        return 1;
+      }),
+    ),
+  );
+  yield* stopErrorReporting;
+  return code;
+});
+
+const teardown: Teardown = (exit, onExit) =>
+  Exit.isSuccess(exit) && typeof exit.value === "number"
+    ? onExit(exit.value)
+    : defaultTeardown(exit, onExit);
+
+BunRuntime.runMain(program, { teardown });

@@ -43,19 +43,38 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { Cause, Config, Console, Data, Effect, Schema } from "effect";
+import { attempt, codeOf, jobError, messageOf } from "./errors.ts";
+import { runCli } from "./run.ts";
 import { SHARE_MARKER, windowWait } from "./share.ts";
 
 const home = homedir();
-const env = (name: string, fallback: string) => process.env[name] || fallback;
-const dbPath = env("HUB_DB", join(home, "data/transcripts/transcripts.sqlite"));
-const shareRoot = env("HUB_SHARE", join(home, "mnt/nas-transcripts"));
-const configDir = env("HUB_CONFIG", join(home, ".config/transcriber-hub"));
-const statusPath = env("HUB_NAS_STATUS", join(home, "data/transcripts/nas-status.json"));
-const hubLog = env("HUB_LOG", join(home, "transcriber-hub-logs/hub.log"));
-const manifestDir = env("HUB_NAS_MANIFESTS", join(shareRoot, "db"));
+/// A setting that an empty value leaves at its default.
+const setting = (name: string, fallback: string) =>
+  Config.String(name).pipe(
+    Config.withDefault(""),
+    Config.map((value) => value || fallback),
+  );
+const NasEnv = Effect.gen(function* () {
+  const shareRoot = yield* setting("HUB_SHARE", join(home, "mnt/nas-transcripts"));
+  const manifestsOverride = yield* Config.String("HUB_NAS_MANIFESTS").pipe(Config.withDefault(""));
+  return {
+    dbPath: yield* setting("HUB_DB", join(home, "data/transcripts/transcripts.sqlite")),
+    shareRoot,
+    configDir: yield* setting("HUB_CONFIG", join(home, ".config/transcriber-hub")),
+    statusPath: yield* setting("HUB_NAS_STATUS", join(home, "data/transcripts/nas-status.json")),
+    hubLog: yield* setting("HUB_LOG", join(home, "transcriber-hub-logs/hub.log")),
+    manifestsOverride,
+    manifestDir: manifestsOverride || join(shareRoot, "db"),
+    /// Set by deploy/mount-ro.sh: the mount error, or the read-only mount point of the agents share.
+    roError: yield* Config.String("NAS_RO_ERROR").pipe(Config.withDefault("")),
+    roMount: yield* Config.String("NAS_RO_MOUNT").pipe(Config.withDefault("")),
+  };
+});
 
 const TABLES = ["recordings", "transcriptions", "cleanups", "audio", "devices"] as const;
 type Table = (typeof TABLES)[number];
+/// Row counts by table. The table names are a literal list, so it stays a TypeScript type.
 type Counts = Record<Table, number>;
 const MANIFEST = /^transcripts-(\d{4}-\d{2}-\d{2})\.json$/;
 const SUPERSEDED_MANIFEST = /^transcripts-(\d{4}-\d{2}-\d{2})\.json\.\d{8}T\d{6}Z$/;
@@ -69,7 +88,11 @@ const BUSY_TIMEOUT_MS = 10_000;
 const LOG_TAIL_BYTES = 8 << 20;
 const MAX_JSON_BYTES = 8 << 20;
 
-type Unavailable = { unavailable: true; reason: string };
+const Unavailable = Schema.Struct({
+  unavailable: Schema.mutableKey(Schema.Literal(true)),
+  reason: Schema.mutableKey(Schema.String),
+});
+type Unavailable = typeof Unavailable.Type;
 type Maybe<T> = T | Unavailable;
 
 const unavailable = (reason: string): Unavailable => ({
@@ -78,51 +101,71 @@ const unavailable = (reason: string): Unavailable => ({
 });
 const isUnavailable = (v: unknown): v is Unavailable =>
   typeof v === "object" && v !== null && (v as { unavailable?: unknown }).unavailable === true;
-const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /// The NAS window started during the run. It stops the whole job (exit 75), never one value.
-class WindowError extends Error {
-  constructor() {
-    super("the NAS window started at 10:57 UTC");
-  }
-}
+class WindowError extends Data.TaggedError("WindowError")<{ readonly message: string }> {}
 
-/// Throw a WindowError when the NAS window has started. Called before each read of the NAS.
-function checkWindow() {
-  if (windowWait(new Date()) > 0) throw new WindowError();
-}
+/// Fails with a WindowError when the NAS window has started. Runs before each read of the NAS.
+const checkWindow = Effect.suspend(() =>
+  windowWait(new Date()) > 0
+    ? Effect.fail(new WindowError({ message: "the NAS window started at 10:57 UTC" }))
+    : Effect.void,
+);
 
-/// Run a read, and turn a throw into an unavailable value with the reason. A WindowError passes
+/// Run a read, and turn a failure into an unavailable value with the reason. A WindowError passes
 /// through, so the job stops.
-async function attempt<T>(what: string, read: () => Promise<T> | T): Promise<Maybe<T>> {
-  try {
-    return await read();
-  } catch (error) {
-    if (error instanceof WindowError) throw error;
-    return unavailable(`${what}: ${messageOf(error)}`);
-  }
-}
+const maybe = <A, E>(what: string, read: Effect.Effect<A, E | WindowError>) =>
+  read.pipe(
+    Effect.map((value): Maybe<A> => value),
+    Effect.catchCause((cause) => {
+      const error = Cause.squash(cause);
+      return error instanceof WindowError
+        ? Effect.fail(error)
+        : Effect.succeed(unavailable(`${what}: ${messageOf(error)}`));
+    }),
+  );
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const hoursSince = (ms: number) => Math.round((Date.now() - ms) / 360_000) / 10;
 
+const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
 /// Read a small regular file, never through a link and never waiting on a FIFO. For a file on the
 /// NAS, it checks the window before each file call, so no call starts after 10:57 UTC.
-async function readSmall(path: string, onNas = true): Promise<string> {
-  const guard = onNas ? checkWindow : () => {};
-  guard();
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+const readSmall = (path: string, onNas = true) => {
+  const guard = onNas ? checkWindow : Effect.void;
+  return guard.pipe(
+    Effect.andThen(
+      Effect.acquireUseRelease(
+        attempt(() => open(path, READ_FLAGS)),
+        (file) =>
+          Effect.gen(function* () {
+            yield* guard;
+            const info = yield* attempt(() => file.stat());
+            if (!info.isFile()) return yield* jobError(`${path} is not a regular file`);
+            if (info.size > MAX_JSON_BYTES)
+              return yield* jobError(`${path} is over ${MAX_JSON_BYTES} bytes`);
+            yield* guard;
+            return yield* attempt(() => file.readFile("utf8"));
+          }),
+        (file) => Effect.promise(() => file.close()),
+      ),
+    ),
+  );
+};
+
+/// JSON.parse of a text as an Effect: a SyntaxError becomes a JobError with its message.
+/// JSON.parse of a text, or null when the text is not JSON.
+const jsonOrNull = (text: string): unknown => {
   try {
-    guard();
-    const info = await file.stat();
-    if (!info.isFile()) throw new Error(`${path} is not a regular file`);
-    if (info.size > MAX_JSON_BYTES) throw new Error(`${path} is over ${MAX_JSON_BYTES} bytes`);
-    guard();
-    return await file.readFile("utf8");
-  } finally {
-    await file.close();
+    return JSON.parse(text);
+  } catch {
+    return null;
   }
-}
+};
+
+const parseJson = (text: string) =>
+  Effect.try({ try: (): unknown => JSON.parse(text), catch: (e) => jobError(messageOf(e)) });
 
 // ---- Share totals ------------------------------------------------------------------------------
 
@@ -130,14 +173,15 @@ async function readSmall(path: string, onNas = true): Promise<string> {
 const TOTALS_WRITER =
   "DSM task 5 (root, daily 07:10 Central): find on the NAS disk, without @eaDir and #recycle";
 
-type TotalsSource = {
-  file: "status/snapshots.json";
-  writer: string;
-  generated: string | null;
-  age_hours: number | null;
+const TotalsSource = Schema.Struct({
+  file: Schema.mutableKey(Schema.Literal("status/snapshots.json")),
+  writer: Schema.mutableKey(Schema.String),
+  generated: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  age_hours: Schema.mutableKey(Schema.NullOr(Schema.Number)),
   /// How long the count took on the NAS, in seconds.
-  count_seconds: number | null;
-};
+  count_seconds: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+});
+type TotalsSource = typeof TotalsSource.Type;
 
 /// The generated time and age of snapshots.json, and why it is not fresh (null when it is): no valid
 /// generated time, over TOTALS_MAX_HOURS old, or over 1 hour in the future. totalsOf and snapshotsOf
@@ -220,30 +264,6 @@ function totalsOf(file: Maybe<SnapshotFile>, share: string) {
   };
 }
 
-/// Whether the transcripts share is mounted: the hub's marker is there. null when it is.
-async function transcriptsReady(): Promise<string | null> {
-  checkWindow();
-  try {
-    await stat(join(shareRoot, SHARE_MARKER));
-    return null;
-  } catch {
-    return `the transcripts share is not mounted at ${shareRoot} (no ${SHARE_MARKER})`;
-  }
-}
-
-/// Whether mount-ro.sh mounted the agents share read-only. null when it did.
-async function agentsReady(): Promise<string | null> {
-  const error = process.env.NAS_RO_ERROR;
-  if (error) return error;
-  const point = process.env.NAS_RO_MOUNT;
-  if (!point) return "the agents share was not mounted: run the job through deploy/mount-ro.sh";
-  const mounts = Bun.spawnSync(["/sbin/mount"]).stdout.toString().split("\n");
-  const line = mounts.find((l) => l.includes(` on ${point} (smbfs`));
-  if (!line) return `the agents share is not mounted at ${point}`;
-  if (!line.includes("read-only")) return `the agents share at ${point} is not mounted read-only`;
-  return null;
-}
-
 // ---- Snapshots ---------------------------------------------------------------------------------
 
 /// The UTC time of a DSM snapshot name, or null when the name is not one.
@@ -256,18 +276,35 @@ function snapshotTime(name: string): number | null {
   return local - offsetMs;
 }
 
-type SnapshotFile = {
-  generated?: unknown;
-  shares?: Record<string, { api?: unknown; dirs?: unknown; totals?: unknown } | undefined>;
-};
+const SnapshotFile = Schema.Struct({
+  generated: Schema.mutableKey(Schema.optionalKey(Schema.Unknown)),
+  shares: Schema.mutableKey(
+    Schema.optionalKey(
+      Schema.Record(
+        Schema.String,
+        Schema.mutableKey(
+          Schema.UndefinedOr(
+            Schema.Struct({
+              api: Schema.mutableKey(Schema.optionalKey(Schema.Unknown)),
+              dirs: Schema.mutableKey(Schema.optionalKey(Schema.Unknown)),
+              totals: Schema.mutableKey(Schema.optionalKey(Schema.Unknown)),
+            }),
+          ),
+        ),
+      ),
+    ),
+  ),
+});
+type SnapshotFile = typeof SnapshotFile.Type;
 
-type Snapshots = {
-  count: number;
-  newest: string | null;
-  from: "api" | "dirs";
-  generated: string | null;
-  age_hours: number | null;
-};
+const Snapshots = Schema.Struct({
+  count: Schema.mutableKey(Schema.Number),
+  newest: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  from: Schema.mutableKey(Schema.Literals(["api", "dirs"])),
+  generated: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  age_hours: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+});
+type Snapshots = typeof Snapshots.Type;
 
 /// The snapshots of one share from snapshots.json: its api answer first, its dirs list only when
 /// api is null. Names in dirs that are not snapshot names (desktop.ini) are left out. Unavailable
@@ -317,132 +354,40 @@ function snapshotsOf(file: Maybe<SnapshotFile>, share: string): Maybe<Snapshots>
   return { count, newest, from, generated, age_hours };
 }
 
-async function readSnapshotFile(): Promise<Maybe<SnapshotFile>> {
-  const ready = await transcriptsReady();
-  if (ready) return unavailable(ready);
-  return attempt("status/snapshots.json on the transcripts share cannot be read", async () => {
-    checkWindow();
-    const parsed: unknown = JSON.parse(await readSmall(join(shareRoot, "status/snapshots.json")));
-    if (typeof parsed !== "object" || parsed === null) throw new Error("it is not a JSON object");
-    return parsed as SnapshotFile;
-  });
-}
-
 // ---- Manifests, the newest backup and the high-water alarm ------------------------------------
 
-type Manifest = {
-  name: string;
-  sha256: string;
-  bytes: number;
-  created_at: string;
-  counts: Partial<Counts>;
-};
+/// A database copy manifest: the fields the status reads. Other fields are kept as they are.
+const Manifest = Schema.Struct({
+  name: Schema.String,
+  sha256: Schema.String,
+  bytes: Schema.Number,
+  created_at: Schema.String,
+  counts: Schema.Struct({
+    recordings: Schema.optionalKey(Schema.Number),
+    transcriptions: Schema.optionalKey(Schema.Number),
+    cleanups: Schema.optionalKey(Schema.Number),
+    audio: Schema.optionalKey(Schema.Number),
+    devices: Schema.optionalKey(Schema.Number),
+  }),
+});
+type Manifest = typeof Manifest.Type;
+const isManifest = Schema.is(Manifest);
 
-function parseManifest(text: string, where: string): Manifest {
-  const m = JSON.parse(text) as Partial<Manifest> | null;
-  if (
-    !m ||
-    typeof m.name !== "string" ||
-    typeof m.sha256 !== "string" ||
-    typeof m.bytes !== "number" ||
-    typeof m.created_at !== "string" ||
-    typeof m.counts !== "object" ||
-    m.counts === null
-  )
-    throw new Error(`${where} is not a database copy manifest`);
-  return m as Manifest;
-}
+const parseManifest = (text: string, where: string) =>
+  parseJson(text).pipe(
+    Effect.flatMap((m) =>
+      isManifest(m)
+        ? Effect.succeed(m)
+        : Effect.fail(jobError(`${where} is not a database copy manifest`)),
+    ),
+  );
 
+/// Every manifest: those in db/ oldest day first, and those in db/superseded with the day in each
+/// name. It holds Manifest values, so it stays a TypeScript type.
 type Manifests = {
-  /// The manifests in db/, oldest day first.
   days: { day: string; manifest: Manifest }[];
-  /// The manifests in db/superseded, with the day in each name.
   superseded: { day: string; manifest: Manifest }[];
 };
-
-/// Every manifest. Any one that does not read makes the whole set unavailable, so the highest
-/// counts are never taken from part of the history.
-/// On the default path (no HUB_NAS_MANIFESTS) the transcripts share must be mounted first.
-async function readManifests(): Promise<Manifests> {
-  if (!process.env.HUB_NAS_MANIFESTS) {
-    const ready = await transcriptsReady();
-    if (ready) throw new Error(ready);
-  }
-  checkWindow();
-  const days = [];
-  for (const name of (await readdir(manifestDir)).sort()) {
-    const day = MANIFEST.exec(name)?.[1];
-    if (!day) continue;
-    const path = join(manifestDir, name);
-    checkWindow();
-    days.push({ day, manifest: parseManifest(await readSmall(path), path) });
-  }
-  const superseded = [];
-  const folder = join(manifestDir, "superseded");
-  let names: string[] = [];
-  try {
-    checkWindow();
-    names = await readdir(folder);
-  } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-  }
-  for (const name of names.sort()) {
-    const day = SUPERSEDED_MANIFEST.exec(name)?.[1];
-    if (!day) continue;
-    const path = join(folder, name);
-    checkWindow();
-    superseded.push({ day, manifest: parseManifest(await readSmall(path), path) });
-  }
-  return { days, superseded };
-}
-
-/// The SHA-256 of a file, read in chunks. It stops when the NAS window starts.
-async function sha256File(path: string): Promise<{ sha256: string; bytes: number }> {
-  checkWindow();
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    checkWindow();
-    if (!(await file.stat()).isFile()) throw new Error(`${path} is not a regular file`);
-    const hash = createHash("sha256");
-    const buffer = Buffer.alloc(1 << 20);
-    let bytes = 0;
-    for (;;) {
-      checkWindow();
-      const { bytesRead } = await file.read(buffer, 0, buffer.length, bytes);
-      if (bytesRead === 0) break;
-      hash.update(buffer.subarray(0, bytesRead));
-      bytes += bytesRead;
-    }
-    return { sha256: hash.digest("hex"), bytes };
-  } finally {
-    await file.close();
-  }
-}
-
-/// The newest database copy: its day, the manifest's SHA-256, and whether the file on the share
-/// has that SHA-256 and size.
-async function newestBackup(manifests: Maybe<Manifests>) {
-  if (isUnavailable(manifests)) return manifests;
-  const newest = manifests.days.at(-1);
-  if (!newest) return unavailable("the share holds no database copy manifest");
-  const { day, manifest } = newest;
-  const ready = await transcriptsReady();
-  const held = ready
-    ? unavailable(ready)
-    : await attempt(`db/${manifest.name} cannot be read`, () =>
-        sha256File(join(shareRoot, "db", manifest.name)),
-      );
-  return {
-    day,
-    name: manifest.name,
-    sha256: manifest.sha256,
-    bytes: manifest.bytes,
-    created_at: manifest.created_at,
-    match: isUnavailable(held)
-      ? held
-      : held.sha256 === manifest.sha256 && held.bytes === manifest.bytes,
-  };
-}
 
 function backupAge(manifests: Maybe<Manifests>) {
   if (isUnavailable(manifests)) return manifests;
@@ -528,85 +473,8 @@ function highWater(live: Maybe<DatabaseNumbers>, manifests: Maybe<Manifests>) {
 
 // ---- Database and last sync --------------------------------------------------------------------
 
+/// The live row counts and the newest recording time. It holds Counts, so it stays a TypeScript type.
 type DatabaseNumbers = { counts: Counts; newest_recorded_at: string | null };
-
-function databaseNumbers(): DatabaseNumbers {
-  const db = new Database(dbPath, { readonly: true, strict: true });
-  try {
-    db.run(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-    return db.transaction(() => {
-      const one = (sql: string) => db.query<{ n: number }, []>(sql).get()?.n;
-      const counts = Object.fromEntries(
-        TABLES.map((t) => {
-          const n = one(`select count(*) as n from ${t}`);
-          if (n === undefined) throw new Error(`no count for ${t}`);
-          return [t, n];
-        }),
-      ) as Counts;
-      const newest =
-        db.query<{ t: string | null }, []>("select max(recorded_at) as t from recordings").get()
-          ?.t ?? null;
-      return { counts, newest_recorded_at: newest };
-    })();
-  } finally {
-    db.close();
-  }
-}
-
-/// The time of the last 200 POST /v1/records: the hub's state file, or the newest such line in the
-/// tail of hub.log while the state file does not exist yet.
-async function lastSync() {
-  const statePath = join(configDir, "last-sync.json");
-  let stateError: string;
-  try {
-    const state = JSON.parse(await readSmall(statePath, false)) as { last_sync?: unknown };
-    const ms = typeof state.last_sync === "string" ? Date.parse(state.last_sync) : NaN;
-    if (Number.isFinite(ms))
-      return { time: iso(ms), from: "state_file", hours_ago: hoursSince(ms) };
-    stateError = `${statePath} has no valid last_sync`;
-  } catch (error) {
-    stateError =
-      error instanceof Error && "code" in error && error.code === "ENOENT"
-        ? `${statePath} does not exist yet`
-        : messageOf(error);
-  }
-  try {
-    const file = await open(
-      hubLog,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    let text: string;
-    try {
-      const size = (await file.stat()).size;
-      const start = Math.max(0, size - LOG_TAIL_BYTES);
-      const buffer = Buffer.alloc(size - start);
-      const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
-      text = buffer.subarray(0, bytesRead).toString("utf8");
-    } finally {
-      await file.close();
-    }
-    let newest = -1;
-    for (const line of text.split("\n")) {
-      if (!line.includes('"POST /v1/records"')) continue;
-      try {
-        const entry = JSON.parse(line) as { route?: unknown; status?: unknown; time?: unknown };
-        if (entry.route !== "POST /v1/records" || entry.status !== 200) continue;
-        const ms = typeof entry.time === "string" ? Date.parse(entry.time) : NaN;
-        if (Number.isFinite(ms)) newest = Math.max(newest, ms);
-      } catch {
-        // A line that is not JSON (hub-run and mount.sh write plain lines) is skipped.
-      }
-    }
-    if (newest >= 0) return { time: iso(newest), from: "hub_log", hours_ago: hoursSince(newest) };
-    return unavailable(
-      `${stateError}, and the last ${LOG_TAIL_BYTES >> 20} MiB of ${hubLog} hold no 200 POST /v1/records`,
-    );
-  } catch (error) {
-    return unavailable(`${stateError}, and ${hubLog} cannot be read: ${messageOf(error)}`);
-  }
-}
-
-// ---- The file ---------------------------------------------------------------------------------
 
 /// Every unavailable value in the status, by its path, such as shares.agents.files.
 function unavailableList(value: unknown, path: string, out: { field: string; reason: string }[]) {
@@ -625,50 +493,6 @@ function unavailableList(value: unknown, path: string, out: { field: string; rea
   return out;
 }
 
-async function writeStatus(status: unknown) {
-  await mkdir(dirname(statusPath), { recursive: true, mode: 0o700 });
-  const temp = join(dirname(statusPath), `.nas-status.${randomBytes(6).toString("hex")}.tmp`);
-  try {
-    await writeFile(temp, `${JSON.stringify(status, null, 1)}\n`, { mode: 0o600, flag: "wx" });
-    await rename(temp, statusPath);
-  } catch (error) {
-    await rm(temp, { force: true }).catch(() => {});
-    throw error;
-  }
-}
-
-async function collect() {
-  const started_at = new Date().toISOString();
-  const database = await attempt("the database cannot be read", databaseNumbers);
-  const manifests = await attempt("the manifests cannot be read", readManifests);
-  const snapshotFile = await readSnapshotFile();
-
-  const transcripts = {
-    name: "transcripts",
-    ...totalsOf(snapshotFile, "transcripts"),
-    newest_backup: await newestBackup(manifests),
-    snapshots: snapshotsOf(snapshotFile, "transcripts"),
-  };
-  const agents = {
-    name: "agents",
-    ...totalsOf(snapshotFile, "agents"),
-    newest_backup: await agentsBackup(),
-    snapshots: snapshotsOf(snapshotFile, "agents"),
-  };
-  const status = {
-    checked_at: "",
-    started_at,
-    shares: [transcripts, agents],
-    database: isUnavailable(database)
-      ? { counts: database, newest_recorded_at: database, last_sync: await lastSync() }
-      : { ...database, last_sync: await lastSync() },
-    high_water: highWater(database, manifests),
-    backup_age: backupAge(manifests),
-  };
-  status.checked_at = new Date().toISOString();
-  return { ...status, unavailable: unavailableList(status, "", []) };
-}
-
 /// A ClickHouse backup name in agent-traces/trace-db, the same names that agent-traces
 /// parseBackupName (packages/nas/archive.ts) reads: <database>-<YYYY-MM-DDTHH-MM-SS-mmmZ>.zip, which
 /// nas:backup makes and nas:copy carries, or the older folder of the same name without .zip. An
@@ -677,61 +501,340 @@ async function collect() {
 const TRACE_BACKUP =
   /^[A-Za-z_][A-Za-z0-9_]*-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)(?:\.zip)?$/;
 
-/// The newest backup on the agents share: the newest ClickHouse backup in agent-traces/trace-db and
-/// the newest Token Gateway copy in gateway-backups, by the time in their names, which the trace
-/// job's nas:copy and nas:gateway-backups write.
-async function agentsBackup() {
-  const why = await agentsReady().catch((error: unknown) => messageOf(error));
-  if (why) return unavailable(why);
-  const root = process.env.NAS_RO_MOUNT ?? "";
-  /// The name whose time (the first match group) is newest.
-  const newestIn = async (folder: string, pattern: RegExp) => {
-    checkWindow();
-    const timed = (await readdir(join(root, folder))).flatMap((n) => {
-      const time = pattern.exec(n)?.[1];
-      return time ? [{ n, time }] : [];
-    });
-    if (!timed.length) return unavailable(`${folder} holds no backup`);
-    const name = timed.sort((a, b) => a.time.localeCompare(b.time)).at(-1)!.n;
-    checkWindow();
-    const info = await lstat(join(root, folder, name));
-    return { name, modified: iso(info.mtimeMs) };
-  };
-  return {
-    trace_db: await attempt("agent-traces/trace-db cannot be read", () =>
-      newestIn("agent-traces/trace-db", TRACE_BACKUP),
-    ),
-    gateway: await attempt("gateway-backups cannot be read", () =>
-      newestIn("gateway-backups", /^gateway-(\d{4}-\d{2}-\d{2})\.sqlite$/),
-    ),
-  };
-}
+const program = Effect.gen(function* () {
+  const env = yield* NasEnv;
+  const { shareRoot, manifestDir } = env;
 
-const say = (line: Record<string, unknown>) =>
-  process.stdout.write(
-    `${JSON.stringify({ time: new Date().toISOString(), event: "nas_status", ...line })}\n`,
+  /// Whether the transcripts share is mounted: the hub's marker is there. null when it is.
+  const transcriptsReady = checkWindow.pipe(
+    Effect.andThen(attempt(() => stat(join(shareRoot, SHARE_MARKER)))),
+    Effect.as<string | null>(null),
+    Effect.catchTag("IoError", () =>
+      Effect.succeed(`the transcripts share is not mounted at ${shareRoot} (no ${SHARE_MARKER})`),
+    ),
   );
 
-if (windowWait(new Date()) > 0) {
-  say({ result: "stopped", error: "it is 10:57 to 12:00 UTC, the NAS window" });
-  process.exit(75);
-}
-try {
-  const status = await collect();
-  await writeStatus(status);
-  say({
-    result: "written",
-    path: statusPath,
-    unavailable: status.unavailable.map((u) => u.field),
-    alarm: isUnavailable(status.high_water) ? null : status.high_water.alarm,
-    backup_stale: isUnavailable(status.backup_age) ? null : status.backup_age.backup_stale,
+  /// Whether mount-ro.sh mounted the agents share read-only. null when it did.
+  const agentsReady = Effect.sync((): string | null => {
+    if (env.roError) return env.roError;
+    const point = env.roMount;
+    if (!point) return "the agents share was not mounted: run the job through deploy/mount-ro.sh";
+    const mounts = Bun.spawnSync(["/sbin/mount"]).stdout.toString().split("\n");
+    const line = mounts.find((l) => l.includes(` on ${point} (smbfs`));
+    if (!line) return `the agents share is not mounted at ${point}`;
+    if (!line.includes("read-only")) return `the agents share at ${point} is not mounted read-only`;
+    return null;
   });
-  process.exit(0);
-} catch (error) {
-  if (error instanceof WindowError) {
-    say({ result: "stopped", error: `${error.message}: the run stopped and wrote nothing` });
-    process.exit(75);
+
+  const readSnapshotFile = Effect.gen(function* () {
+    const ready = yield* transcriptsReady;
+    if (ready) return unavailable(ready);
+    return yield* maybe(
+      "status/snapshots.json on the transcripts share cannot be read",
+      Effect.gen(function* () {
+        yield* checkWindow;
+        const parsed = yield* parseJson(yield* readSmall(join(shareRoot, "status/snapshots.json")));
+        if (typeof parsed !== "object" || parsed === null)
+          return yield* jobError("it is not a JSON object");
+        // The fields of snapshots.json that the status reads are each checked where they are read.
+        return parsed as SnapshotFile;
+      }),
+    );
+  });
+
+  /// Every manifest. Any one that does not read makes the whole set unavailable, so the highest
+  /// counts are never taken from part of the history.
+  /// On the default path (no HUB_NAS_MANIFESTS) the transcripts share must be mounted first.
+  const readManifests = Effect.gen(function* () {
+    if (!env.manifestsOverride) {
+      const ready = yield* transcriptsReady;
+      if (ready) return yield* jobError(ready);
+    }
+    yield* checkWindow;
+    const days: Manifests["days"] = [];
+    for (const name of (yield* attempt(() => readdir(manifestDir))).sort()) {
+      const day = MANIFEST.exec(name)?.[1];
+      if (!day) continue;
+      const path = join(manifestDir, name);
+      yield* checkWindow;
+      days.push({ day, manifest: yield* parseManifest(yield* readSmall(path), path) });
+    }
+    const superseded: Manifests["superseded"] = [];
+    const folder = join(manifestDir, "superseded");
+    yield* checkWindow;
+    const names = yield* attempt(() => readdir(folder)).pipe(
+      Effect.catchIf(
+        (error) => codeOf(error) === "ENOENT",
+        () => Effect.succeed<string[]>([]),
+      ),
+    );
+    for (const name of names.sort()) {
+      const day = SUPERSEDED_MANIFEST.exec(name)?.[1];
+      if (!day) continue;
+      const path = join(folder, name);
+      yield* checkWindow;
+      superseded.push({ day, manifest: yield* parseManifest(yield* readSmall(path), path) });
+    }
+    const manifests: Manifests = { days, superseded };
+    return manifests;
+  });
+
+  /// The SHA-256 of a file, read in chunks. It stops when the NAS window starts.
+  const sha256File = (path: string) =>
+    checkWindow.pipe(
+      Effect.andThen(
+        Effect.acquireUseRelease(
+          attempt(() => open(path, READ_FLAGS)),
+          (file) =>
+            Effect.gen(function* () {
+              yield* checkWindow;
+              if (!(yield* attempt(() => file.stat())).isFile())
+                return yield* jobError(`${path} is not a regular file`);
+              const hash = createHash("sha256");
+              const buffer = Buffer.alloc(1 << 20);
+              let bytes = 0;
+              for (;;) {
+                yield* checkWindow;
+                const { bytesRead } = yield* attempt(() =>
+                  file.read(buffer, 0, buffer.length, bytes),
+                );
+                if (bytesRead === 0) break;
+                hash.update(buffer.subarray(0, bytesRead));
+                bytes += bytesRead;
+              }
+              return { sha256: hash.digest("hex"), bytes };
+            }),
+          (file) => Effect.promise(() => file.close()),
+        ),
+      ),
+    );
+
+  /// The newest database copy: its day, the manifest's SHA-256, and whether the file on the share
+  /// has that SHA-256 and size.
+  const newestBackup = (manifests: Maybe<Manifests>) =>
+    Effect.gen(function* () {
+      if (isUnavailable(manifests)) return manifests;
+      const newest = manifests.days.at(-1);
+      if (!newest) return unavailable("the share holds no database copy manifest");
+      const { day, manifest } = newest;
+      const ready = yield* transcriptsReady;
+      const held = ready
+        ? unavailable(ready)
+        : yield* maybe(
+            `db/${manifest.name} cannot be read`,
+            sha256File(join(shareRoot, "db", manifest.name)),
+          );
+      return {
+        day,
+        name: manifest.name,
+        sha256: manifest.sha256,
+        bytes: manifest.bytes,
+        created_at: manifest.created_at,
+        match: isUnavailable(held)
+          ? held
+          : held.sha256 === manifest.sha256 && held.bytes === manifest.bytes,
+      };
+    });
+
+  const databaseNumbers = Effect.acquireUseRelease(
+    Effect.sync(() => new Database(env.dbPath, { readonly: true, strict: true })),
+    (db) =>
+      Effect.gen(function* () {
+        db.run(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+        const read = db.transaction(() => {
+          const one = (sql: string) => db.query<{ n: number }, []>(sql).get()?.n;
+          const counts: Partial<Counts> = {};
+          for (const t of TABLES) {
+            const n = one(`select count(*) as n from ${t}`);
+            if (n === undefined) return jobError(`no count for ${t}`);
+            counts[t] = n;
+          }
+          const newest =
+            db.query<{ t: string | null }, []>("select max(recorded_at) as t from recordings").get()
+              ?.t ?? null;
+          const numbers: DatabaseNumbers = { counts: counts as Counts, newest_recorded_at: newest };
+          return numbers;
+        })();
+        if (!("counts" in read)) return yield* read;
+        return read;
+      }),
+    (db) => Effect.sync(() => db.close()),
+  );
+
+  /// The time of the last 200 POST /v1/records: the hub's state file, or the newest such line in
+  /// the tail of hub.log while the state file does not exist yet.
+  const lastSync = Effect.gen(function* () {
+    const statePath = join(env.configDir, "last-sync.json");
+    const fromState = yield* readSmall(statePath, false).pipe(
+      Effect.flatMap(parseJson),
+      Effect.map((state) => {
+        const value = (state as { last_sync?: unknown } | null)?.last_sync;
+        const ms = typeof value === "string" ? Date.parse(value) : NaN;
+        return Number.isFinite(ms)
+          ? { time: iso(ms), from: "state_file", hours_ago: hoursSince(ms) }
+          : `${statePath} has no valid last_sync`;
+      }),
+      Effect.catchCause((cause) => {
+        const error = Cause.squash(cause);
+        return Effect.succeed(
+          codeOf(error) === "ENOENT" ? `${statePath} does not exist yet` : messageOf(error),
+        );
+      }),
+    );
+    if (typeof fromState !== "string") return fromState;
+    const stateError = fromState;
+    const tail = Effect.acquireUseRelease(
+      attempt(() => open(env.hubLog, READ_FLAGS)),
+      (file) =>
+        Effect.gen(function* () {
+          const size = (yield* attempt(() => file.stat())).size;
+          const start = Math.max(0, size - LOG_TAIL_BYTES);
+          const buffer = Buffer.alloc(size - start);
+          const { bytesRead } = yield* attempt(() => file.read(buffer, 0, buffer.length, start));
+          return buffer.subarray(0, bytesRead).toString("utf8");
+        }),
+      (file) => Effect.promise(() => file.close()),
+    );
+    return yield* tail.pipe(
+      Effect.map((text) => {
+        let newest = -1;
+        for (const line of text.split("\n")) {
+          if (!line.includes('"POST /v1/records"')) continue;
+          // A line that is not JSON (hub-run and mount.sh write plain lines) is skipped.
+          const entry = jsonOrNull(line) as {
+            route?: unknown;
+            status?: unknown;
+            time?: unknown;
+          } | null;
+          if (!entry || entry.route !== "POST /v1/records" || entry.status !== 200) continue;
+          const ms = typeof entry.time === "string" ? Date.parse(entry.time) : NaN;
+          if (Number.isFinite(ms)) newest = Math.max(newest, ms);
+        }
+        if (newest >= 0)
+          return { time: iso(newest), from: "hub_log", hours_ago: hoursSince(newest) };
+        return unavailable(
+          `${stateError}, and the last ${LOG_TAIL_BYTES >> 20} MiB of ${env.hubLog} hold no 200 POST /v1/records`,
+        );
+      }),
+      Effect.catchCause((cause) =>
+        Effect.succeed(
+          unavailable(
+            `${stateError}, and ${env.hubLog} cannot be read: ${messageOf(Cause.squash(cause))}`,
+          ),
+        ),
+      ),
+    );
+  });
+
+  const writeStatus = (status: unknown) =>
+    Effect.gen(function* () {
+      const { statusPath } = env;
+      yield* attempt(() => mkdir(dirname(statusPath), { recursive: true, mode: 0o700 }));
+      const temp = join(dirname(statusPath), `.nas-status.${randomBytes(6).toString("hex")}.tmp`);
+      yield* attempt(() =>
+        writeFile(temp, `${JSON.stringify(status, null, 1)}\n`, { mode: 0o600, flag: "wx" }),
+      ).pipe(
+        Effect.andThen(attempt(() => rename(temp, statusPath))),
+        Effect.tapError(() => attempt(() => rm(temp, { force: true })).pipe(Effect.ignore)),
+      );
+    });
+
+  /// The newest backup on the agents share: the newest ClickHouse backup in agent-traces/trace-db
+  /// and the newest Token Gateway copy in gateway-backups, by the time in their names, which the
+  /// trace job's nas:copy and nas:gateway-backups write.
+  const agentsBackup = Effect.gen(function* () {
+    const why = yield* agentsReady.pipe(
+      Effect.catchCause((cause) => Effect.succeed(messageOf(Cause.squash(cause)))),
+    );
+    if (why) return unavailable(why);
+    const root = env.roMount;
+    /// The name whose time (the first match group) is newest.
+    const newestIn = (folder: string, pattern: RegExp) =>
+      Effect.gen(function* () {
+        yield* checkWindow;
+        const timed = (yield* attempt(() => readdir(join(root, folder)))).flatMap((n) => {
+          const time = pattern.exec(n)?.[1];
+          return time ? [{ n, time }] : [];
+        });
+        if (!timed.length) return unavailable(`${folder} holds no backup`);
+        const name = timed.sort((a, b) => a.time.localeCompare(b.time)).at(-1)!.n;
+        yield* checkWindow;
+        const info = yield* attempt(() => lstat(join(root, folder, name)));
+        return { name, modified: iso(info.mtimeMs) };
+      });
+    return {
+      trace_db: yield* maybe(
+        "agent-traces/trace-db cannot be read",
+        newestIn("agent-traces/trace-db", TRACE_BACKUP),
+      ),
+      gateway: yield* maybe(
+        "gateway-backups cannot be read",
+        newestIn("gateway-backups", /^gateway-(\d{4}-\d{2}-\d{2})\.sqlite$/),
+      ),
+    };
+  });
+
+  const collect = Effect.gen(function* () {
+    const started_at = new Date().toISOString();
+    const database = yield* maybe("the database cannot be read", databaseNumbers);
+    const manifests = yield* maybe("the manifests cannot be read", readManifests);
+    const snapshotFile = yield* readSnapshotFile;
+
+    const transcripts = {
+      name: "transcripts",
+      ...totalsOf(snapshotFile, "transcripts"),
+      newest_backup: yield* newestBackup(manifests),
+      snapshots: snapshotsOf(snapshotFile, "transcripts"),
+    };
+    const agents = {
+      name: "agents",
+      ...totalsOf(snapshotFile, "agents"),
+      newest_backup: yield* agentsBackup,
+      snapshots: snapshotsOf(snapshotFile, "agents"),
+    };
+    const status = {
+      checked_at: "",
+      started_at,
+      shares: [transcripts, agents],
+      database: isUnavailable(database)
+        ? { counts: database, newest_recorded_at: database, last_sync: yield* lastSync }
+        : { ...database, last_sync: yield* lastSync },
+      high_water: highWater(database, manifests),
+      backup_age: backupAge(manifests),
+    };
+    status.checked_at = new Date().toISOString();
+    return { ...status, unavailable: unavailableList(status, "", []) };
+  });
+
+  const say = (line: Record<string, unknown>) =>
+    Console.log(JSON.stringify({ time: new Date().toISOString(), event: "nas_status", ...line }));
+
+  if (windowWait(new Date()) > 0) {
+    yield* say({ result: "stopped", error: "it is 10:57 to 12:00 UTC, the NAS window" });
+    return 75;
   }
-  say({ result: "failed", error: messageOf(error).slice(0, 300) });
-  process.exit(1);
-}
+  return yield* collect.pipe(
+    Effect.tap(writeStatus),
+    Effect.flatMap((status) =>
+      say({
+        result: "written",
+        path: env.statusPath,
+        unavailable: status.unavailable.map((u) => u.field),
+        alarm: isUnavailable(status.high_water) ? null : status.high_water.alarm,
+        backup_stale: isUnavailable(status.backup_age) ? null : status.backup_age.backup_stale,
+      }),
+    ),
+    Effect.as(0),
+    Effect.catchCause((cause) => {
+      const error = Cause.squash(cause);
+      if (error instanceof WindowError)
+        return say({
+          result: "stopped",
+          error: `${error.message}: the run stopped and wrote nothing`,
+        }).pipe(Effect.as(75));
+      return say({ result: "failed", error: messageOf(error).slice(0, 300) }).pipe(Effect.as(1));
+    }),
+  );
+});
+
+runCli(program);
