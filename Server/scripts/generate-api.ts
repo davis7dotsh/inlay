@@ -2,11 +2,28 @@ import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Console, Effect } from "effect";
-import openapiTS, { astToString } from "openapi-typescript";
 import { format, resolveConfig } from "prettier";
 import { parse } from "yaml";
 import { attempt, serverError } from "../src/errors.ts";
 import { runScript } from "./run.ts";
+
+// openapi-typescript builds its output with the TypeScript 5 compiler API,
+// which TypeScript 7 no longer ships. Load its modules with their `typescript`
+// import pointed at the `typescript-5` alias.
+const typescript5 = JSON.stringify(Bun.resolveSync("typescript-5", import.meta.dir));
+Bun.plugin({
+  name: "openapi-typescript on typescript-5",
+  setup(build) {
+    build.onLoad({ filter: /[\\/]openapi-typescript[\\/]dist[\\/].*\.mjs$/ }, async ({ path }) => ({
+      contents: (await Bun.file(path).text()).replace(
+        /from\s*["']typescript["']/g,
+        `from ${typescript5}`,
+      ),
+      loader: "js",
+    }));
+  },
+});
+const { default: openapiTS, astToString } = await import("openapi-typescript");
 
 const serverDirectory = resolve(import.meta.dir, "..");
 const repositoryDirectory = resolve(serverDirectory, "..");
