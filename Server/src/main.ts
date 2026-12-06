@@ -13,6 +13,7 @@ import { createHTTPServer } from "./http-server.ts";
 import { GenerationService, defaultProofreadingPrompt } from "./generation-service.ts";
 import { logError, logInfo, logWarn } from "./log.ts";
 import { NativeInference } from "./inference/native-inference.ts";
+import { logDeepgramStatus } from "./inference/deepgram.ts";
 import { ServerVersion } from "./version.ts";
 
 /**
@@ -62,6 +63,7 @@ const program = Effect.gen(function* () {
     return yield* Console.log(usage);
   if (process.argv.includes("--print-default-proofreading-prompt"))
     return yield* Console.log(defaultProofreadingPrompt);
+  yield* logDeepgramStatus;
   const server = yield* startServer(yield* parseConfiguration());
   logInfo("server_listening", { address: server.address });
   return yield* Effect.never;

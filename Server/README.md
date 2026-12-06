@@ -145,7 +145,7 @@ For server-only development alongside an installed Transcriber instance, use `--
 | `--proof-helper`, `--proof-model`   | `TRANSCRIBER_TEXT_ENGINE_PATH`, `TRANSCRIBER_TEXT_MODEL`       |
 | `--dev`                             | `TRANSCRIBER_DEV=1`                                            |
 
-The dev runner fixes its host to loopback and defaults to port 8391, `.local/server` for data, and `.local/server.log` for logs. Set `TRANSCRIBER_SPEECH_MODEL` and `TRANSCRIBER_TEXT_MODEL` when using the paths above. Without those overrides, the dev runner on macOS uses the default locations `~/Library/Application Support/Transcriber/Models/ggml-large-v3-turbo.bin` and `~/.transcriber/models/Qwen3-4B-Instruct-2507-MLX-4bit`. `scripts/download-model.sh` installs Whisper in the first location when `TRANSCRIBER_MODEL_DIR` is unset.
+The dev runner fixes its host to loopback and defaults to port 8391, `.local/server` for data, and `.local/server.log` for logs. Set `TRANSCRIBER_SPEECH_MODEL` and `TRANSCRIBER_TEXT_MODEL` when using the paths above. Without those overrides, the dev runner on macOS uses the default locations `~/Library/Application Support/Transcriber/Models/ggml-large-v3-turbo.bin` and `~/.transcriber/models/Qwen3-4B-Instruct-2507-MLX-4bit`. `scripts/download-model.sh` installs Whisper in the first location when `TRANSCRIBER_MODEL_DIR` is unset. A fresh clone starts and answers `/v1/health` with no keys and no models, but it cannot transcribe until the Whisper model is installed.
 
 ## Remote access
 

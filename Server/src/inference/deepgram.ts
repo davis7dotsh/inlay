@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Config, Data, Effect, Option, Redacted, Schema } from "effect";
 import { attempt } from "../errors.ts";
+import { logInfo } from "../log.ts";
 
 /** "auth" and "rejected" are permanent for the request; "failed", "timeout", and "empty" are retryable. */
 export const DeepgramFailureKind = Schema.Literals([
@@ -86,6 +87,12 @@ export const deepgramApiKey = Effect.gen(function* () {
   }
   cachedKey = { stamp, key };
   return key;
+});
+
+/** Logs once at start when DEEPGRAM_API_KEY is not set: Deepgram is off and Whisper handles speech. Never logs a value. */
+export const logDeepgramStatus = Effect.gen(function* () {
+  if (yield* deepgramApiKey) return;
+  logInfo("deepgram_off", { message: "DEEPGRAM_API_KEY missing: Deepgram off, Whisper only" });
 });
 
 function deepgramLanguage(language: string) {
