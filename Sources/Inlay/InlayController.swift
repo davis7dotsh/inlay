@@ -1435,8 +1435,8 @@ final class InlayController: ObservableObject {
                 transcript = record.finalText
                 message = backup ? "Insertion unconfirmed. Copied to clipboard if needed." : "Insertion unconfirmed. Your words are here to copy."
                 deliveryStatus = .unconfirmed; status = "Check insertion"
-            case .failed(let reason):
-                transcript = record.finalText; message = reason; deliveryStatus = .failed; status = "Ready to copy"
+            case .failed(let reason, let label):
+                transcript = record.finalText; message = reason; deliveryStatus = .failed; status = label
             }
         }
         // An older server delivery still gets its receipt and History entry,

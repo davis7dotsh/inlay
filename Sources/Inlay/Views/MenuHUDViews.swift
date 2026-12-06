@@ -246,10 +246,10 @@ struct DictationHUD: View {
             if controller.canCancelWithEscape { controller.cancelDictation() }
             else if !controller.activity.isBusy { controller.dismissFeedback() }
         }
-        .help(controller.errorMessage ?? hudLabel)
+        .help(hudDetail)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(InlayBuild.current.displayName) dictation")
-        .accessibilityValue(controller.errorMessage ?? hudLabel)
+        .accessibilityValue(hudDetail)
         .accessibilityIdentifier("hud.status")
     }
 
@@ -307,8 +307,8 @@ struct DictationHUD: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Copy again")
-                .accessibilityLabel("Copy again")
+                .help("Copy transcript")
+                .accessibilityLabel("Copy transcript")
                 .accessibilityIdentifier("hud.copy-again")
             }
             if showsSavedTake || result != .copied {
@@ -347,6 +347,14 @@ struct DictationHUD: View {
         controller.lastRecordingSavedLocally && (controller.activity == .success || controller.activity == .failed)
     }
 
+    private var hudDetail: String {
+        controller.errorMessage ?? (showsDeliveryFailure ? controller.lastDelivery : hudLabel)
+    }
+
+    private var showsDeliveryFailure: Bool {
+        controller.attentionPresented && controller.activity == .failed && controller.lastDeliveryStatus == .failed
+    }
+
     private var hudLabel: String {
         switch controller.activity {
         case .idle: "Ready"
@@ -354,6 +362,7 @@ struct DictationHUD: View {
         case .recording: "Listening"
         case .transcribing: "Processing"
         case .delivering: "Inserting"
+        case .failed where showsDeliveryFailure: controller.statusMessage
         case .success, .failed: showsSavedTake ? "Saved on this Mac" : result.hudLabel
         }
     }

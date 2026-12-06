@@ -101,7 +101,7 @@ struct TextDeliveryTransaction {
         let snapshot: ClipboardSnapshot
         switch ClipboardSnapshot.capture(pasteboard) {
         case .success(let value): snapshot = value
-        case .failure(let error): return .failed(reason: error.localizedDescription)
+        case .failure(let error): return .failed(reason: error.localizedDescription, label: error.label)
         }
         var clipboard = DeliveryClipboardLease(pasteboard: pasteboard, snapshot: snapshot)
         defer { clipboard.restore() }
@@ -143,7 +143,8 @@ struct TextDeliveryTransaction {
 
         // Without a backup, a slow editor that reads after restoration pastes the
         // previous clipboard instead, so hold the staged paste longer.
-        let confirmation = await confirm(text, within: .milliseconds(preservesClipboard ? 1_500 : 700))
+        let restoreAfterPaste = !canKeepBackup(over: snapshot)
+        let confirmation = await confirm(text, within: .milliseconds(restoreAfterPaste ? 1_500 : 700))
         guard !Task.isCancelled, confirmation != .blocked else {
             return .unconfirmed(clipboardBackup: false)
         }
@@ -197,12 +198,17 @@ struct TextDeliveryTransaction {
             .failed(reason: reason + " Your words are ready to copy.")
     }
 
+    private func canKeepBackup(over snapshot: ClipboardSnapshot) -> Bool {
+        !preservesClipboard && snapshot.allowsAutomaticReplacement
+    }
+
     private func keepBackup(_ text: String, in clipboard: inout DeliveryClipboardLease, unchangedSince count: Int) -> Bool {
-        !preservesClipboard && clipboard.keepBackup(text, unchangedSince: count)
+        canKeepBackup(over: clipboard.snapshot) && clipboard.keepBackup(text, unchangedSince: count)
     }
 
     private func copyNewChunk(_ text: String, expectedCount: Int) -> Bool {
         guard !preservesClipboard, !Task.isCancelled, case .success(let snapshot) = ClipboardSnapshot.capture(pasteboard),
+              snapshot.allowsAutomaticReplacement,
               OwnedPasteboardRevisions.onlyOwnedChanges(on: pasteboard, since: expectedCount,
                                                         through: snapshot.changeCount) else { return false }
         var clipboard = DeliveryClipboardLease(pasteboard: pasteboard, snapshot: snapshot)

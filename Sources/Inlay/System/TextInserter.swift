@@ -25,7 +25,7 @@ enum InsertionOutcome: Equatable {
     case inserted
     case copied(reason: String)
     case unconfirmed(clipboardBackup: Bool)
-    case failed(reason: String)
+    case failed(reason: String, label: String = "Ready to copy")
 }
 
 enum InsertionDestination: Equatable {
@@ -676,48 +676,60 @@ enum ClipboardPreservationError: LocalizedError {
     case unavailable
     case tooLarge
 
+    var label: String {
+        switch self {
+        case .unavailable: "Clipboard unavailable"
+        case .tooLarge: "Clipboard too large"
+        }
+    }
+
     var errorDescription: String? {
         switch self {
-        case .unavailable: "The current clipboard cannot be preserved safely. Copy this transcript manually."
-        case .tooLarge: "The current clipboard is too large to preserve safely. Copy this transcript manually."
+        case .unavailable: "Inlay couldn't save the clipboard for pasting. Your transcript is ready to copy."
+        case .tooLarge: "The clipboard exceeds the \(ClipboardSnapshot.maximumMiB) MiB paste limit. Your transcript is ready to copy. Copy something smaller before dictating again."
         }
     }
 }
 
 @MainActor
 struct ClipboardSnapshot {
+    // Allow typical video clips and layered images for a temporary paste, but
+    // keep the existing, smaller limit for replacing content with a backup.
+    nonisolated static let maximumMiB = 128
+    private static let maximumReplaceableBytes = 32 * 1_024 * 1_024
+
     let changeCount: Int
-    let items: [[NSPasteboard.PasteboardType: Data]]
+    private let items: [NSPasteboardItem]
+    let allowsAutomaticReplacement: Bool
 
     static func capture(_ pasteboard: NSPasteboard) -> Result<Self, ClipboardPreservationError> {
         let changeCount = pasteboard.changeCount
         var totalBytes = 0
-        var items: [[NSPasteboard.PasteboardType: Data]] = []
-        for item in pasteboard.pasteboardItems ?? [] {
-            var values: [NSPasteboard.PasteboardType: Data] = [:]
+        var items: [NSPasteboardItem] = []
+        // Prepare every representation before clearing the original clipboard.
+        let originals = pasteboard.pasteboardItems ?? []
+        guard !originals.isEmpty || (pasteboard.types ?? []).isEmpty else { return .failure(.unavailable) }
+        for item in originals {
+            guard !item.types.isEmpty else { return .failure(.unavailable) }
+            let saved = NSPasteboardItem()
             for type in item.types {
                 guard let data = item.data(forType: type) else { return .failure(.unavailable) }
+                guard data.count <= maximumMiB * 1_024 * 1_024 - totalBytes else { return .failure(.tooLarge) }
+                guard saved.setData(data, forType: type) else { return .failure(.unavailable) }
                 totalBytes += data.count
-                guard totalBytes <= 32 * 1_024 * 1_024 else { return .failure(.tooLarge) }
-                values[type] = data
             }
-            items.append(values)
+            items.append(saved)
         }
         guard pasteboard.changeCount == changeCount else { return .failure(.unavailable) }
-        return .success(Self(changeCount: changeCount, items: items))
+        return .success(Self(changeCount: changeCount, items: items,
+                             allowsAutomaticReplacement: totalBytes <= maximumReplaceableBytes))
     }
 
     func restore(on pasteboard: NSPasteboard, onlyIfUnchangedSince expectedCount: Int) {
         // If the user copied something during transcription/insertion, it wins.
         guard pasteboard.changeCount == expectedCount else { return }
-        let restored = items.map { values in
-            let item = NSPasteboardItem()
-            for (type, data) in values { item.setData(data, forType: type) }
-            return item
-        }
-        guard pasteboard.changeCount == expectedCount else { return }
         let restoredCount = OwnedPasteboardRevisions.prepare(pasteboard)
         guard pasteboard.changeCount == restoredCount else { return }
-        if !restored.isEmpty { pasteboard.writeObjects(restored) }
+        if !items.isEmpty { pasteboard.writeObjects(items) }
     }
 }
