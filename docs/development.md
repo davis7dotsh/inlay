@@ -50,7 +50,7 @@ Use **Start dictation** in the Inlay Dev menu, not **Test microphone**, for reco
 
 - Dictate past the old three-minute limit, with a distinctive phrase near the start and another near the end. Finish, then inspect the duration and both phrases in **History**.
 - Stop the development server mid-take; keep speaking, finish, and relaunch Inlay Dev with the same `INLAY_CLIENT_DATA_DIR`. Start another short dictation while still offline. Restore the same server and verify the two results are individually selectable under **Copy finished dictation**, without pasting into the previous app or overwriting the clipboard.
-- Quit Inlay Dev mid-dictation, reopen it, and check the recovered transcript. An explicitly cancelled dictation should not return as a finished result. No manual step here verifies a sudden power loss.
+- Quit Inlay Dev mid-dictation, reopen it, and check the recovered transcript. Cancel a usable dictation and check that it appears in History without pasting. On another take, choose **Undo cancel** within eight seconds and check the original cursor. No manual step here verifies a sudden power loss.
 
 ## Bundled local server (Release)
 

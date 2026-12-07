@@ -33,7 +33,7 @@ Use your own model paths if they are already installed. The script builds the se
 
 ## Long dictations and recovery
 
-- With an updated app **and server**, a take can run for **up to two hours**. Check **This Mac → Recording limit** before starting. If it shows three minutes, update the running server and its native helpers. Updating only the Mac app leaves an older server’s limit in place. For hands-free recording, use **Start dictation** in the menu bar, or set the shortcut to **Double tap to toggle** under **This Mac**. Finish the take to keep it; the **×** button discards an active recording.
+- With an updated app **and server**, a take can run for **up to two hours**. Check **This Mac → Recording limit** before starting. If it shows three minutes, update the running server and its native helpers. Updating only the Mac app leaves an older server’s limit in place. For hands-free recording, use **Start dictation** in the menu bar, or set the shortcut to **Double tap to toggle** under **This Mac**. Finish to paste, or press **×** to keep a usable take in History without pasting.
 - Inlay writes audio to this Mac while you talk. If the connection drops, keep speaking. Once a server is configured, you can also **start dictation while offline**; Inlay saves the audio needed for transcription, without a separate original-microphone track.
 - Leave Inlay open or reopen it with the **same server** selected. The saved count in the window or menu bar shows dictations awaiting upload. After recovery, choose **Copy finished dictation** or open **History**. Recovered text is never automatically pasted or copied over your clipboard.
 - Keep enough free disk space: one hour of speech audio uses about **230 MB** on this Mac, plus about **690 MB** for an optional 48 kHz mono original. If the Mac loses power, only audio already written to disk can be recovered.
@@ -104,6 +104,8 @@ The dev runner stores shared history/settings in `.local/server`, device prefere
 For newly launched Electron apps, Inlay requests accessibility support when a take begins and checks for an editable field for up to three seconds while recording starts independently. The field must become verifiable before you release the key; a short first take or slow renderer can still use the clipboard fallback. Unsupported native apps do not wait for this preparation. Enabling an Electron accessibility tree can increase that app's memory and CPU use for its lifetime; Inlay leaves it enabled so other assistive tools can continue using it. This activation mechanism is specific to Electron; Chrome fields use their existing accessibility support.
 
 All connected Macs share history, tagged by device. Both original and inference audio are kept by default; **Keep original microphone audio** changes original retention for future takes. Back up the server data directory to preserve history.
+
+Cancelling a usable take stops the microphone and keeps transcribing into History without pasting. **Undo cancel** is available for eight seconds and can insert the captured portion only at the safely verified original cursor; it never restarts the microphone. Starting another take closes that opportunity. Relaunch recovery never pastes automatically.
 
 ## Releases
 
