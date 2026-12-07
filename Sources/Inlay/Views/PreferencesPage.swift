@@ -133,9 +133,17 @@ private struct DevicePreferencesForm: View {
                 }
                 .accessibilityIdentifier("preferences.activation")
                 if controller.activationMode == .tapToggle {
-                    Text("Recording continues until you tap again, press the stop button, or reach 3 minutes.")
+                    Text("Tap again or press Stop to finish recording.")
                         .font(.caption)
                         .foregroundStyle(InlayPalette.muted)
+                }
+                LabeledContent("Recording limit", value: Duration.seconds(controller.recordingLimit)
+                    .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide)))
+                    .accessibilityIdentifier("preferences.recording-limit")
+                if let health = controller.serverHealth, health.apiVersion == InlayAPI.version, health.maximumRecordingSeconds == nil {
+                    Text("Update the server to transcribe longer recordings.")
+                        .font(.caption)
+                        .foregroundStyle(InlayPalette.warning)
                 }
                 LabeledContent {
                     Button(controller.isCheckingShortcut ? "Stop checking" : "Check shortcut") {

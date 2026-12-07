@@ -155,6 +155,13 @@ final class InlayController: ObservableObject {
         return shortcut.title
     }
     var isServerReady: Bool { serverHealth?.ready == true && serverHealth?.apiVersion == InlayAPI.version }
+    /// The spool fixes the limit for the whole take, even if server health changes.
+    var recordingLimit: Int {
+        if let activeSpool { return activeSpool.maximumSeconds }
+        if isServerReady, let serverHealth { return serverHealth.supportedRecordingSeconds }
+        return InlayAPI.maximumRecordingSeconds
+    }
+
     /// A configured Mac can keep dictation locally without a healthy connection.
     /// A known incompatible server is not an offline destination.
     var canStartDictation: Bool {
@@ -182,7 +189,6 @@ final class InlayController: ObservableObject {
     private var applyingConfiguration = false
     private var recordingTimer: Timer?
     private var recordingStart: TimeInterval = 0
-    private var recordingLimit = InlayAPI.maximumRecordingSeconds
     private var microphoneStartTask: Task<Void, Never>?
     private var recorderStopTask: Task<CapturedAudio, Error>?
     private var deliveryTail: Task<Void, Never>?
@@ -1086,7 +1092,7 @@ final class InlayController: ObservableObject {
         sessionID = UUID()
         let current = sessionID
         let live = isServerReady
-        recordingLimit = live ? (serverHealth?.supportedRecordingSeconds ?? InlayAPI.maximumRecordingSeconds) : InlayAPI.maximumRecordingSeconds
+        let initialLimit = recordingLimit
         lastRecordingSavedLocally = false
         isTestSession = isTest
         sessionClipboardOnly = !isTest && Self.insertionMode(for: permissions) == .clipboardOnly
@@ -1135,7 +1141,7 @@ final class InlayController: ObservableObject {
                 }
                 activeClient = connection
                 let spool = try RecordingSpool.create(in: clientRoot, id: current, endpoint: endpoint, isTest: isTest,
-                                                      maximumSeconds: recordingLimit)
+                                                      maximumSeconds: created == nil ? InlayAPI.maximumRecordingSeconds : initialLimit)
                 activeSpool = spool
                 let keepOriginal = created?.settings.preferences.keepOriginalAudio == true
                 if let created {
