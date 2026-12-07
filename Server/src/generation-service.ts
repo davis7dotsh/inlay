@@ -57,7 +57,7 @@ import {
   dictionaryValidationError,
   dictionaryVocabularyTerms,
 } from "./domain/dictionary.ts";
-import { cleanTranscript } from "./domain/cleaner.ts";
+import { cleanTranscript, removeEnglishHesitations } from "./domain/cleaner.ts";
 import { composeDictation } from "./domain/composition.ts";
 import { formatSpokenList } from "./domain/lists.ts";
 import { evaluateCorrectionInWorker } from "./domain/correction-runtime.ts";
@@ -1781,7 +1781,7 @@ export class GenerationService {
   }
 
   private async proofread(
-    text: string,
+    source: string,
     settings: ServerPreferences,
     dictionaryChanged: boolean,
     language: string,
@@ -1789,6 +1789,12 @@ export class GenerationService {
   ) {
     const started = performance.now(),
       terms = dictionaryVocabularyTerms(settings.dictionary);
+    // Make hesitation cleanup the fallback too. Rejected proposals and helper
+    // outages must not put pauses back into an otherwise usable transcript.
+    const text =
+      settings.textCorrectionEnabled && language === "en"
+        ? removeEnglishHesitations(source, terms)
+        : source;
     const make = (
       status: TextProcessingRecord["status"],
       extra: Partial<TextProcessingRecord> = {},
