@@ -1,0 +1,7 @@
+{
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "triggerOnDrafts": false,
+  "autoReview": [],
+  "ignorePatterns": "**/dist/**\n**/build/**\n**/node_modules/**\nbun.lock\npackage-lock.json\npnpm-lock.yaml\nyarn.lock\n**/docs/**\n**/doc.json"
+}
