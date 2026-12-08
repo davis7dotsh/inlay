@@ -47,13 +47,14 @@ enum InsertionAccessibilityPolicy {
 struct InsertionPreparationEnvironment<Value: Sendable>: Sendable {
     var read: @Sendable () -> InsertionPreparationRead<Value>
     var activate: @Sendable () -> InsertionAccessibilityActivation
+    var waitForWebFocus: Bool
     var canWait: @Sendable () -> Bool
     var now: @Sendable () -> TimeInterval
     var pause: @Sendable (UInt64) async throws -> Void
 }
 
 /// Accessibility mode can precede the renderer's usable tree. Request it once,
-/// then read focus without resetting Electron's two-second activation debounce.
+/// then read focus without resetting the renderer's activation debounce.
 enum InsertionPreparation {
     static let readinessSeconds: TimeInterval = 3
     static let pollingSeconds: TimeInterval = 0.1
@@ -71,6 +72,10 @@ enum InsertionPreparation {
         guard !Task.isCancelled else { return .blocked(reason: cancelled) }
         switch activation {
         case .unsupported, .unavailable:
+            // Chromium can expose the editor asynchronously even when its
+            // optional mode request isn't acknowledged. Keep polling the
+            // original window while the key is held, just as for Electron.
+            if environment.waitForWebFocus { break }
             // The optional mode query may have stalled while focus or safety
             // changed. Only the current anchored classification can fall back.
             let refreshed = environment.read()

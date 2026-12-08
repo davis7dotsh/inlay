@@ -139,6 +139,7 @@ enum InsertionCaretPolicy {
 /// Never reads document text, activates another application, or sends Return.
 @MainActor
 final class TextInserter {
+    private static let chatGPTBetaID = "com.openai.codex.beta"
     private let pasteboard: NSPasteboard
     private(set) var confirmedAnchor: InsertionTarget?
 
@@ -156,10 +157,14 @@ final class TextInserter {
     static func beginDestinationCapture() -> InsertionDestinationCapture {
         // This is a change detector, not the target owner. A nonactivating panel
         // may own AX focus without matching NSWorkspace's active application.
-        let initialActivation = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let initialActivation = frontmost?.processIdentifier
+        let chatGPTBetaPID = frontmost?.bundleIdentifier == chatGPTBetaID ? initialActivation : nil
         let cutoff = InsertionCaptureCutoff()
         let task = Task<InsertionDestination, Never> { @MainActor in
-            let snapshot = await readOffMain { await readPreparedDestinationSnapshot(cutoff: cutoff) }
+            let snapshot = await readOffMain {
+                await readPreparedDestinationSnapshot(cutoff: cutoff, chatGPTBetaPID: chatGPTBetaPID)
+            }
             guard !Task.isCancelled else {
                 return .blocked(reason: "Dictation was cancelled. Nothing was pasted or copied.")
             }
@@ -277,10 +282,18 @@ final class TextInserter {
         }
         let expected = target.snapshot
         var probe = await readOffMain { probeField(expected.focus) }
-        // Some rich editors briefly omit selection metadata during a render.
-        // Retry once, never discard the captured caret requirement.
-        if expected.selection != nil, case .valid(selection: nil) = probe, !Task.isCancelled {
-            do { try await Task.sleep(nanoseconds: 60_000_000) }
+        // A render can briefly hide the selection or the entire web editor.
+        // Retry only the probe, never a write or a known cursor change.
+        let isChatGPTBeta = target.application.bundleIdentifier == chatGPTBetaID
+        retry: for _ in 0..<(isChatGPTBeta ? 3 : 1) {
+            guard expected.selection != nil, !Task.isCancelled else { break }
+            switch probe {
+            case .valid(nil): break
+            case .changed where isChatGPTBeta &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier: break
+            default: break retry
+            }
+            do { try await Task.sleep(for: .milliseconds(60)) }
             catch { return .blocked(reason: "Dictation was cancelled.") }
             probe = await readOffMain { probeField(expected.focus) }
         }
@@ -449,7 +462,8 @@ final class TextInserter {
         return .valid(selection: selectedRange(of: latest.element))
     }
 
-    private nonisolated static func readPreparedDestinationSnapshot(cutoff: InsertionCaptureCutoff) async -> InsertionDestinationSnapshot {
+    private nonisolated static func readPreparedDestinationSnapshot(cutoff: InsertionCaptureCutoff,
+                                                                   chatGPTBetaPID: pid_t?) async -> InsertionDestinationSnapshot {
         guard !Task.isCancelled, AXIsProcessTrusted() else {
             return .blocked(reason: "Allow Accessibility access to check the destination safely. Nothing was pasted or copied.")
         }
@@ -471,6 +485,7 @@ final class TextInserter {
             CFGetTypeID(value) == AXUIElementGetTypeID() ? (value as! AXUIElement) : nil
         }
         let original = FocusedApplicationSnapshot(element: application, window: window)
+        let isChatGPTBeta = applicationPID == chatGPTBetaPID
         let preparation = InsertionPreparationEnvironment<InsertionFieldSnapshot>(
             read: {
                 switch readDestinationSnapshot(expectedApplication: original) {
@@ -479,7 +494,8 @@ final class TextInserter {
                 case .blocked(let reason): return .blocked(reason: reason)
                 }
             },
-            activate: { enableWebAccessibilityIfNeeded(in: original) },
+            activate: { enableWebAccessibilityIfNeeded(in: original, isChatGPTBeta: isChatGPTBeta) },
+            waitForWebFocus: isChatGPTBeta,
             canWait: { cutoff.canWait },
             now: { ProcessInfo.processInfo.systemUptime },
             pause: { try await Task.sleep(nanoseconds: $0) }
@@ -533,24 +549,26 @@ final class TextInserter {
                                             strategy: .keyboardPaste, pasteCommand: nil))
     }
 
-    /// Electron documents this application attribute for third-party assistive
-    /// clients. Native unsupported apps keep their ordinary immediate path.
-    private nonisolated static func enableWebAccessibilityIfNeeded(in application: FocusedApplicationSnapshot) -> InsertionAccessibilityActivation {
+    private nonisolated static func enableWebAccessibilityIfNeeded(in application: FocusedApplicationSnapshot,
+                                                                   isChatGPTBeta: Bool) -> InsertionAccessibilityActivation {
         guard !Task.isCancelled, AXIsProcessTrusted(), applicationIsFocused(application) else {
             return .blocked(reason: "Focus or Accessibility access changed while preparing dictation. Nothing was pasted or copied.")
         }
         let app = application.element
+        // ChatGPT Beta embeds Chromium, which listens for AXEnhancedUserInterface
+        // instead of Electron's AXManualAccessibility. Both debounce activation.
+        let attribute = (isChatGPTBeta ? "AXEnhancedUserInterface" : "AXManualAccessibility") as CFString
         var current: CFTypeRef?
-        let read = AXUIElementCopyAttributeValue(app, "AXManualAccessibility" as CFString, &current)
+        let read = AXUIElementCopyAttributeValue(app, attribute, &current)
         guard !Task.isCancelled, AXIsProcessTrusted(), applicationIsFocused(application) else {
             return .blocked(reason: "Focus or Accessibility access changed while preparing dictation. Nothing was pasted or copied.")
         }
         if let activation = InsertionAccessibilityPolicy.afterRead(read, enabled: current as? Bool) {
             return activation
         }
-        // Never repeat this write during retries: Electron restarts a two-second
+        // Never repeat this write during retries: Chromium restarts a two-second
         // debounce on every request, and its mode getter is not tree readiness.
-        let write = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let write = AXUIElementSetAttributeValue(app, attribute, kCFBooleanTrue)
         guard !Task.isCancelled, AXIsProcessTrusted(), applicationIsFocused(application) else {
             return .blocked(reason: "Focus or Accessibility access changed while preparing dictation. Nothing was pasted or copied.")
         }
