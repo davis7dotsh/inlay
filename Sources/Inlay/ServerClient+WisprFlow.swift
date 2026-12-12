@@ -65,16 +65,4 @@ extension ServerClient {
         let sha256 = hash.finalize().map { String(format: "%02x", $0) }.joined()
         return WisprFlowArtifactManifest(filename: filename, byteCount: byteCount, sha256: sha256)
     }
-    func wisprFlowArtifact(_ id: UUID, filename: WisprFlowArtifactName) async throws -> URL {
-        let (temporary, response) = try await session.download(for: request(path: "v1/generations/\(id)/artifacts/\(filename.rawValue)"))
-        try Self.validate(response)
-        let directory = InlayTemporaryDirectory.url.appendingPathComponent("Inlay-remote-preview", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let destination = directory.appendingPathComponent("\(id)-\(filename.rawValue)")
-        try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.moveItem(at: temporary, to: destination)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
-        return destination
-    }
-
 }

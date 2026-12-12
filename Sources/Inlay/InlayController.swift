@@ -38,6 +38,17 @@ final class InlayController: ObservableObject {
     private var undoTask: Task<Void, Never>?
     private var undoExpiresAt: ContinuousClock.Instant?
     var isUndoPending: Bool { undoTake != nil }
+    var undoCopiesAudio: Bool { undoTake?.audioFile == true }
+    @Published private(set) var audioFileMode = false
+    @Published private(set) var audioCopyFeedback: AudioCopyFeedback?
+    private var latestAudioRequest: UUID?
+    @Published var audioShortcutEnabled = true {
+        didSet {
+            guard audioShortcutEnabled != oldValue else { return }
+            if !applyingConfiguration { configuration.update { $0.audioShortcutEnabled = audioShortcutEnabled } }
+            hotkey.audioShortcutEnabled = audioShortcutEnabled
+        }
+    }
     private static let undoWindow: Double = 8
     @Published var permissions: PermissionSnapshot
     @Published var isHotkeyActive = false
@@ -153,6 +164,7 @@ final class InlayController: ObservableObject {
     var isCapturing: Bool { activity.isCapturing }
     var recordingUsesClipboard: Bool { isCapturing && insertionDestination == .clipboard }
     var isBusy: Bool { activity.isBusy || !pendingDictations.isEmpty }
+    var transcribingInBackground: Bool { !activity.isBusy && isBusy && foregroundPending == nil }
     var pendingDictationCount: Int { pendingDictations.count }
     var canCancelWithEscape: Bool { isCapturing && !hotkey.isHoldingFn }
     var triggerKeyTitle: String {
@@ -213,7 +225,13 @@ final class InlayController: ObservableObject {
     private var shortcutCheckStarted: TimeInterval = 0
     private var shortcutCheckEntries: [String] = []
     private var sessionID = UUID() {
-        didSet { if sessionID != oldValue { hudModelState = nil } }
+        didSet {
+            if sessionID != oldValue {
+                hudModelState = nil
+                audioCopyFeedback = nil
+                audioFileMode = false
+            }
+        }
     }
     private var activeGenerationID: UUID?
     private var activeClient: ServerClient?
@@ -227,6 +245,8 @@ final class InlayController: ObservableObject {
         let upload: Task<UploadOutcome, Error>?
         let spool: RecordingSpool
         let destination: InsertionDestinationCapture?
+        let audioFile: Bool
+        var audioReceipt: DeliveryReceipt?
         var task: Task<Void, Never>?
         var sealed = false
         var resolved = false
@@ -236,9 +256,10 @@ final class InlayController: ObservableObject {
         var target: (destination: InsertionDestination, anchor: DictationDestination?)?
 
         init(session: UUID, id: UUID?, client: ServerClient, upload: Task<UploadOutcome, Error>?,
-             spool: RecordingSpool, destination: InsertionDestinationCapture?) {
+             spool: RecordingSpool, destination: InsertionDestinationCapture?, audioFile: Bool) {
             self.session = session; self.id = id; self.client = client; self.upload = upload
             self.spool = spool; self.destination = destination
+            self.audioFile = audioFile
         }
 
         /// Stops work but keeps the spool, so quitting never loses a take.
@@ -298,6 +319,7 @@ final class InlayController: ObservableObject {
         refreshPermissions()
         // Capture files are temporary only; server history is never examined here.
         CapturedAudio.cleanupOrphans()
+        AudioFileExport.cleanup()
         try? FileManager.default.removeItem(at: InlayTemporaryDirectory.url.appendingPathComponent("Inlay-remote-preview"))
         hasInitialized = true
         updateLoginItem()
@@ -326,6 +348,7 @@ final class InlayController: ObservableObject {
         if dictationSoundsEnabled != settings.dictationSoundsEnabled { dictationSoundsEnabled = settings.dictationSoundsEnabled }
         if customTriggerKeyCode != settings.customTriggerKeyCode { customTriggerKeyCode = settings.customTriggerKeyCode }
         if preserveClipboard != settings.preserveClipboard { preserveClipboard = settings.preserveClipboard }
+        if audioShortcutEnabled != settings.audioShortcutEnabled { audioShortcutEnabled = settings.audioShortcutEnabled }
         applyingConfiguration = false
     }
 
@@ -639,6 +662,25 @@ final class InlayController: ObservableObject {
         }
     }
 
+    func copyHistoryAudio(_ record: GenerationRecord) async throws {
+        let request = UUID()
+        latestAudioRequest = request
+        let revision = connectionRevision
+        let baseline = NSPasteboard.general.changeCount
+        let url = try await client().downloadAudioForCopy(record)
+        try await publishAudio(url, since: baseline) {
+            self.latestAudioRequest == request && self.connectionRevision == revision
+        }
+    }
+
+    private func publishAudio(_ url: URL, since baseline: Int, allowed: () -> Bool) async throws {
+        let result = await AudioFileClipboard.copy(url, since: baseline) {
+            !self.isShuttingDown && !Task.isCancelled && allowed()
+        }
+        try result.get()
+        AudioFileExport.cleanup()
+    }
+
     func openGenerationAudio(_ generation: GenerationRecord, kind: AudioKind) {
         Task { [weak self] in
             guard let self else { return }
@@ -707,7 +749,7 @@ final class InlayController: ObservableObject {
                 pending.gate.keepInHistory()
                 statusMessage = "Saving to history…"
             }
-        } else if let earlier = pendingDictations.last {
+        } else if let earlier = foregroundPending {
             errorMessage = nil
             showEarlierDictation(earlier)
         }
@@ -720,7 +762,7 @@ final class InlayController: ObservableObject {
         resetSession()
         let discardError = discardRecording(spool)
         if let generation, let connection { Task { try? await connection.cancel(generation) } }
-        let remaining = pendingDictations.last
+        let remaining = foregroundPending
         if let remaining { showEarlierDictation(remaining) }
         else {
             activity = .idle; hudProgressText = nil
@@ -745,8 +787,9 @@ final class InlayController: ObservableObject {
             Task { try? await pending.client.cancel(id) }
         }
         discardError = discardRecording(pending.spool) ?? discardError
-        let remaining = pendingDictations.last?.session
+        let remaining = foregroundPending?.session
         sessionID = remaining ?? UUID()
+        audioFileMode = foregroundPending?.audioFile == true
         activity = remaining == nil ? .idle : .transcribing
         if remaining == nil { hudProgressText = nil }
         statusMessage = remaining == nil ? "Cancelled" : "Cancelled · Earlier dictation is still processing"
@@ -785,17 +828,8 @@ final class InlayController: ObservableObject {
     }
 
     private func openUndoWindow(for take: PendingDictation) {
-        guard let id = take.id, let endpoint = take.spool.manifest.endpoint else { take.gate.keepInHistory(); return }
         hudTask?.cancel()
-        // Save intent before waiting for capture teardown or final frame counts.
-        if let index = pendingEntries.firstIndex(where: { $0.id == id && $0.endpoint == endpoint }) {
-            pendingEntries[index].disposition = .historyOnly
-        } else {
-            pendingEntries.append(.init(id: id, endpoint: endpoint,
-                inferenceFrames: nil, originalFrames: nil, isTest: take.spool.manifest.isTest,
-                sealedAt: Date(), disposition: .historyOnly))
-        }
-        savePendingEntries()
+        persistCancellation(for: take)
         undoTake = take
         let expiresAt = ContinuousClock.now.advanced(by: .seconds(Self.undoWindow))
         undoExpiresAt = expiresAt
@@ -807,6 +841,20 @@ final class InlayController: ObservableObject {
             guard let self, undoTake === take else { return }
             keepCancelledTake()
         }
+    }
+
+    // The user can cancel before the server returns an ID. Save intent
+    // as soon as both the cancellation and generation are known.
+    private func persistCancellation(for take: PendingDictation) {
+        guard let id = take.id, let endpoint = take.spool.manifest.endpoint else { return }
+        if let index = pendingEntries.firstIndex(where: { $0.id == id && $0.endpoint == endpoint }) {
+            pendingEntries[index].disposition = .historyOnly
+        } else {
+            pendingEntries.append(.init(id: id, endpoint: endpoint,
+                inferenceFrames: nil, originalFrames: nil, isTest: take.spool.manifest.isTest,
+                sealedAt: Date(), disposition: .historyOnly))
+        }
+        savePendingEntries()
     }
 
     private func closeCancelledDeliveries() {
@@ -822,9 +870,15 @@ final class InlayController: ObservableObject {
         undoTake = nil; undoDeadline = nil; undoExpiresAt = nil
     }
 
+    // A file that's already been delivered transcribes silently in the background.
+    private var foregroundPending: PendingDictation? {
+        pendingDictations.last { $0.audioReceipt == nil }
+    }
+
     private func showEarlierDictation(_ pending: PendingDictation) {
         hudTask?.cancel()
         sessionID = pending.session
+        audioFileMode = pending.audioFile
         activity = .transcribing
         statusMessage = "Earlier dictation is still processing"
         onHUDVisibility?(true)
@@ -864,13 +918,13 @@ final class InlayController: ObservableObject {
 
     /// A cancellation intent can precede the frame counts; keep it and any receipt.
     private func addPendingEntry(id: UUID, endpoint: String, finish: FinishGenerationRequest, isTest: Bool,
-                                 disposition: PendingDeliveryDisposition? = nil) throws {
+                                 disposition: PendingDeliveryDisposition? = nil, receipt: DeliveryReceipt? = nil) throws {
         let previous = pendingEntries.first { $0.id == id && $0.endpoint == endpoint }
         if let previous, previous.inferenceFrames != nil { return }
         let next = pendingEntries.filter { $0.id != id || $0.endpoint != endpoint } + [PendingGenerationEntry(
             id: id, endpoint: endpoint, inferenceFrames: finish.inferenceFrames, originalFrames: finish.originalFrames,
             continuationID: finish.continuationID, isTest: isTest, sealedAt: Date(),
-            disposition: previous?.disposition ?? disposition, receipt: previous?.receipt)]
+            disposition: previous?.disposition ?? disposition, receipt: receipt ?? previous?.receipt)]
         guard pendingStore.save(next) else { throw CocoaError(.fileWriteUnknown) }
         pendingEntries = next
         if pendingPersistenceError != nil { pendingPersistenceError = nil }
@@ -1020,7 +1074,7 @@ final class InlayController: ObservableObject {
                 let speechMatches = record.inferenceAudio.map { $0.frameCount == frames } ?? completed
                 let originalMatches = record.originalAudio.map { $0.frameCount == finish.originalFrames } ?? (completed || finish.originalFrames == nil)
                 if record.status != .receiving && speechMatches && originalMatches {
-                    try addPendingEntry(id: sealed, endpoint: endpoint, finish: finish, isTest: false)
+                    try addPendingEntry(id: sealed, endpoint: endpoint, finish: finish, isTest: false, receipt: manifest.audioReceipt)
                     return
                 }
                 guard record.status.isTerminal else { throw ServerClientError.invalidResponse }
@@ -1045,7 +1099,7 @@ final class InlayController: ObservableObject {
         let finish = fresh.outcome.finish
         guard finish.inferenceFrames == frames else { throw ServerClientError.invalidResponse }
         try spool.recordSeal(id: fresh.id, finish: finish)
-        try addPendingEntry(id: fresh.id, endpoint: endpoint, finish: finish, isTest: false)
+        try addPendingEntry(id: fresh.id, endpoint: endpoint, finish: finish, isTest: false, receipt: manifest.audioReceipt)
         _ = try await connection.finish(fresh.id, value: finish)
     }
 
@@ -1234,7 +1288,11 @@ final class InlayController: ObservableObject {
                 // No take started, so a double-tap monitor must not latch.
                 return false
             }
-            return beginDictation(isTest: false)
+            return beginDictation(isTest: false, audioFile: hotkey.startsWithAudio)
+        }
+        hotkey.onToggleAudio = { [weak self] in
+            guard let self, isCapturing, !isCheckingShortcut, !isTestSession else { return }
+            audioFileMode.toggle()
         }
         hotkey.onRelease = { [weak self] in
             guard let self else { return }
@@ -1252,7 +1310,7 @@ final class InlayController: ObservableObject {
     /// Returns whether a take actually started. A double-tap monitor latches
     /// only on true, so a rejected start cannot leave a phantom recording.
     @discardableResult
-    private func beginDictation(isTest: Bool) -> Bool {
+    private func beginDictation(isTest: Bool, audioFile: Bool = false) -> Bool {
         guard !isCapturing, !isShuttingDown, !isRecordingKey else { return false }
         outputMuter.restore()
         permissions = PermissionSnapshot.capture()
@@ -1276,9 +1334,12 @@ final class InlayController: ObservableObject {
         }
         keepCancelledTake()
         hudTask?.cancel(); errorMessage = nil; attentionPresented = false
+        // A slow export or History download must not clobber a newer take.
+        latestAudioRequest = nil
         // Confirmed cursor moves matter only to takes that overlap them.
         if pendingDictations.isEmpty { insertionRebases.removeAll() }
         sessionID = UUID()
+        audioFileMode = audioFile
         let current = sessionID
         let live = isServerReady
         let initialLimit = recordingLimit
@@ -1290,62 +1351,31 @@ final class InlayController: ObservableObject {
         recordingInputName = input.name
         recordingFeedback.reset()
         activity = .starting
-        statusMessage = live ? "Connecting recording…" : "Starting local recording…"
-        onHUDVisibility?(true)
-        if live, !isTest, !sessionClipboardOnly {
-            let capture = TextInserter.beginDestinationCapture()
-            destinationTask = capture
-            Task { [weak self] in
-                let destination = await capture.value
-                guard let self, sessionID == current, isCapturing else { return }
-                insertionDestination = destination
-                prepareContinuation(for: destination.target.map(DictationDestination.field))
-            }
-        } else { prepareContinuation(for: .test) }
-        microphoneStartTask = Task { [weak self] in
+        statusMessage = isTest ? "Microphone test" : "Dictation"
+        let start: @MainActor @Sendable () async -> Void = { [weak self] in
             guard let self else { return }
             defer { if sessionID == current { microphoneStartTask = nil } }
             do {
                 let connection = try client()
                 let endpoint = preferences.endpoint
-                var created: GenerationRecord?
-                if live {
-                    do { created = try await connection.create(.init(requestID: current, device: deviceIdentity, mode: isTest ? .test : .dictation)) }
-                    catch {
-                        // Health can still be green when Wi-Fi drops between pressing the key and admission.
-                        guard !isTest, !Task.isCancelled, Self.permitsLocalFallback(error) else { throw error }
-                    }
-                }
-                guard sessionID == current, activity == .starting, !Task.isCancelled else {
-                    if let created { Task { try? await connection.cancel(created.id) } }; return
-                }
-                if let created {
-                    guard created.status == .receiving else { throw ServerClientError.invalidResponse }
-                    activeGenerationID = created.id
-                    sharedPreferences = created.settings
-                } else {
-                    destinationTask?.cancel(); destinationTask = nil
-                    insertionDestination = .clipboard
-                }
+                guard sessionID == current, activity == .starting, !Task.isCancelled else { return }
                 activeClient = connection
-                let spool = try RecordingSpool.create(in: clientRoot, id: current, endpoint: endpoint, isTest: isTest,
-                                                      maximumSeconds: created == nil ? InlayAPI.maximumRecordingSeconds : initialLimit)
+                let spool = RecordingSpool.create(in: clientRoot, id: current, endpoint: endpoint, isTest: isTest,
+                                                  maximumSeconds: initialLimit)
                 activeSpool = spool
-                let keepOriginal = created?.settings.preferences.keepOriginalAudio == true
-                if let created {
-                    uploadTask = Task { try await connection.upload(spool, to: created.id, preserveOriginal: keepOriginal) }
+                if live {
+                    uploadTask = startUpload(spool, connection: connection, isTest: isTest)
                 }
                 // A released take owns its teardown. Never let its asynchronous
                 // stop consume the new microphone request.
                 if let recorderStopTask { _ = try? await recorderStopTask.value }
                 guard sessionID == current, activity == .starting, !Task.isCancelled else { return }
                 recordingStart = ProcessInfo.processInfo.systemUptime
-                statusMessage = "Starting microphone…"
-                try await recorder.start(deviceID: deviceID, preserveOriginalAudio: keepOriginal, spool: spool)
+                try await recorder.start(deviceID: deviceID, preserveOriginalAudio: live, spool: spool)
                 guard sessionID == current, activity == .starting, !Task.isCancelled else { return }
                 outputAudioPending = true
                 activity = .recording
-                statusMessage = created == nil ? "Recording on this Mac" : "Listening"
+                statusMessage = uploadTask == nil ? "Recording on this Mac" : "Listening"
                 announceOutcome(statusMessage, .start)
                 startRecordingTimer()
             } catch is CancellationError {
@@ -1357,7 +1387,73 @@ final class InlayController: ObservableObject {
                 refreshServer()
             }
         }
+        // Dispatch the input request before laying out the panel or asking
+        // the destination app for its accessibility tree.
+        if #available(macOS 26, *) {
+            let task = Task.immediate { await start() }
+            guard sessionID == current else { return false }
+            microphoneStartTask = task
+        } else {
+            microphoneStartTask = Task { await start() }
+        }
+        onHUDVisibility?(true)
+        if live, !isTest, !sessionClipboardOnly {
+            let capture = TextInserter.beginDestinationCapture()
+            destinationTask = capture
+            Task { [weak self] in
+                let destination = await capture.value
+                guard let self, sessionID == current, isCapturing else { return }
+                insertionDestination = destination
+                prepareContinuation(for: destination.target.map(DictationDestination.field))
+            }
+        } else { prepareContinuation(for: .test) }
         return true
+    }
+
+    /// Begin admission alongside the hardware. The take can already have
+    /// transferred to the pending queue when a slow server returns its ID.
+    private func startUpload(_ spool: RecordingSpool, connection: ServerClient, isTest: Bool) -> Task<UploadOutcome, Error> {
+        let request = CreateGenerationRequest(requestID: spool.id, device: deviceIdentity, mode: isTest ? .test : .dictation)
+        return Task { [weak self] in
+            let created: GenerationRecord
+            do {
+                created = try await connection.create(request)
+                guard created.status == .receiving else { throw ServerClientError.invalidResponse }
+            } catch {
+                spool.configureOriginal(false)
+                if let self, !Task.isCancelled, activeSpool === spool {
+                    if !isTest {
+                        uploadTask = nil
+                        destinationTask?.cancel(); destinationTask = nil
+                        insertionDestination = .clipboard
+                        statusMessage = "Recording on this Mac"
+                        if !Self.permitsLocalFallback(error) { errorMessage = Self.connectionMessage(error) }
+                    } else {
+                        failSession(Self.connectionMessage(error), cancelServer: false)
+                        refreshServer()
+                    }
+                }
+                throw error
+            }
+            guard let self, !Task.isCancelled, !self.isShuttingDown else {
+                // A cancelled caller would immediately cancel the HTTP request.
+                Task { try? await connection.cancel(created.id) }
+                throw CancellationError()
+            }
+            if activeSpool === spool {
+                activeGenerationID = created.id
+                sharedPreferences = created.settings
+            } else if let pending = pendingDictations.first(where: { $0.spool === spool }) {
+                pending.id = created.id
+                if pending.gate.requiresOriginalSelection { persistCancellation(for: pending) }
+            } else {
+                try? await connection.cancel(created.id)
+                throw CancellationError()
+            }
+            let original = created.settings.preferences.keepOriginalAudio
+            spool.configureOriginal(original)
+            return try await connection.upload(spool, to: created.id, preserveOriginal: original)
+        }
     }
 
     private static func permitsLocalFallback(_ error: Error) -> Bool {
@@ -1396,20 +1492,28 @@ final class InlayController: ObservableObject {
         stopRecordingTimer(); resetLevels()
         recordingFeedback.finish(atLimit: atLimit, limit: recordingLimit)
         activity = .transcribing
-        statusMessage = interruption != nil ? "Saving interrupted recording…" : activeGenerationID == nil ? "Saving on this Mac…" : "Finishing upload…"
+        statusMessage = interruption != nil ? "Saving interrupted recording…" : uploadTask == nil ? "Saving on this Mac…" : "Finishing upload…"
         if let interruption { errorMessage = interruption; announceOutcome("Recording interrupted. \(interruption)", .attention) }
-        hudProgressText = activeGenerationID == nil ? "Saving" : "Uploading"
+        hudProgressText = uploadTask == nil ? "Saving" : "Uploading"
         let current = sessionID
         let test = isTestSession
         let capturedDestination = insertionDestination
         let clipboardCount = recordingClipboardChangeCount
+        if audioFileMode {
+            destinationTask?.cancel()
+            destinationTask = nil
+            latestAudioRequest = current
+        }
         let pending = PendingDictation(session: current, id: activeGenerationID, client: connection, upload: uploadTask,
-                                       spool: spool, destination: destinationTask)
+                                       spool: spool, destination: destinationTask, audioFile: audioFileMode)
         // Usually known at release, so a later take can continue a list in another field.
-        let knownDestination: InsertionDestination? = test || interruption != nil || sessionClipboardOnly ? .clipboard : capturedDestination
+        let knownDestination: InsertionDestination? = test || interruption != nil || sessionClipboardOnly || pending.audioFile
+            ? .clipboard : capturedDestination
         pending.target = knownDestination.map { Self.resolve($0, isTest: test, releasedAt: releasedAt) }
         pendingDictations.append(pending)
-        if cancelled {
+        if pending.audioFile, interruption != nil {
+            pending.gate.keepInHistory()
+        } else if cancelled {
             // A take saved only on this Mac is never pasted, so there is nothing to undo.
             if pending.upload == nil { pending.gate.keepInHistory() }
             else if pending.gate.hold() { openUndoWindow(for: pending) }
@@ -1429,6 +1533,9 @@ final class InlayController: ObservableObject {
                 if !isShuttingDown { refreshSavedRecordingCount() }
                 if pendingDictations.isEmpty {
                     deliveryTail = nil
+                    if audioCopyFeedback != nil, !isCapturing, !lastRecordingSavedLocally {
+                        statusMessage = isServerReady ? "Ready when you are" : serverStatusMessage
+                    }
                     applyConfiguration(configuration.configuration)
                 }
             }
@@ -1439,12 +1546,22 @@ final class InlayController: ObservableObject {
                 catch { if interruption == nil { throw error } }
                 pending.spool.finish()
                 try Task.checkCancellation()
-                guard let upload = pending.upload, let liveID = pending.id else {
+                if pending.audioFile, pending.spool.snapshot().inferenceBytes >= 16_000 {
+                    // The uploader tails the same files independently. Deliver while
+                    // we still own them, even if the server has gone away.
+                    let receipt = await deliverAudio(pending, since: clipboardCount)
+                    pending.audioReceipt = receipt
+                    try Task.checkCancellation()
+                    do { try pending.spool.update { $0.audioReceipt = receipt } }
+                    catch { pendingPersistenceError = "Could not save audio copy status. The recording will still upload." }
+                }
+                guard let upload = pending.upload else {
                     guard pending.spool.snapshot().inferenceBytes >= 16_000 else { throw AudioRecordingError.noAudio }
                     if sessionID == current { showLocalSave(interruption: interruption) }
                     return // Recovery on a healthy check is always manual-copy, never insertion.
                 }
                 var uploadOutcome = try await upload.value
+                guard let liveID = pending.id else { throw ServerClientError.invalidResponse }
                 if !uploadOutcome.complete {
                     // The server stopped taking this generation's audio (an
                     // outage, restart, or idle expiry). Send the whole spool to
@@ -1481,7 +1598,8 @@ final class InlayController: ObservableObject {
                 // response could later re-upload a take the server already has.
                 try pending.spool.recordSeal(id: id, finish: finish)
                 try addPendingEntry(id: id, endpoint: endpoint, finish: finish, isTest: test,
-                                    disposition: pending.gate.requiresOriginalSelection ? .historyOnly : nil)
+                                    disposition: pending.gate.requiresOriginalSelection ? .historyOnly : nil,
+                                    receipt: pending.audioReceipt)
                 pending.sealed = true // A lost response is not a rejected seal.
                 var result: GenerationRecord
                 do { result = try await connection.finish(id, value: finish) }
@@ -1502,6 +1620,17 @@ final class InlayController: ObservableObject {
                     pending.resolved = true // Terminal on the server; visible in History.
                     throw ServerClientError.rejected(422, result.error ?? "The server could not process this recording.", "")
                 }
+                if pending.audioFile {
+                    guard let receipt = pending.audioReceipt else { throw AudioRecordingError.noAudio }
+                    if sessionID == current {
+                        lastTranscript = result.previewText.isEmpty ? result.finalText : result.previewText
+                        lastAudioSeconds = result.audioSeconds
+                        lastTranscriptionSeconds = (result.speech?.processingSeconds ?? 0) + (result.proofreading?.processingSeconds ?? 0)
+                    }
+                    await settle(receipt, for: pending, id: id)
+                    refreshServer()
+                    return
+                }
                 // Processing and uploads overlap. Clipboard/paste transactions
                 // remain ordered and each keeps its original destination.
                 await precedingDelivery?.value
@@ -1519,12 +1648,7 @@ final class InlayController: ObservableObject {
                     if sessionID == current { lastDelivery = message; errorMessage = nil }
                 }
                 // A cancel after dispatch cannot interrupt confirmation or its receipt.
-                pending.settlingReceipt = true
-                saveReceipt(receipt, for: pending)
-                do {
-                    try await connection.delivery(id, receipt: receipt)
-                    pending.resolved = true
-                } catch { continuationAnchors.removeAll { $0.generationID == id } }
+                await settle(receipt, for: pending, id: id)
                 // Other takes can change the shared last-delivery state during the receipt request.
                 let delivered: DictationDeliveryStatus = receipt.status == "cancelled" ? .kept : (DictationDeliveryStatus(rawValue: receipt.status) ?? .failed)
                 if sessionID == current {
@@ -1568,29 +1692,97 @@ final class InlayController: ObservableObject {
                         activity = .idle
                         statusMessage = "Still processing on the server"
                     }
+                } else if sessionID == current, let receipt = pending.audioReceipt, !saved {
+                    // Export and server processing are independent outcomes.
+                    let message = receipt.status == "copied" ? "Audio copied. Transcription failed." : "Transcription failed."
+                    errorMessage = "\(message) \(failure)"
+                    audioCopyFeedback = AudioCopyFeedback(message: message, succeeded: false)
+                    attentionPresented = true
+                    activity = .failed
+                    onHUDVisibility?(true)
+                    announceOutcome(message, .failure)
+                    dismissHUDAfter(seconds: 4, clearAttention: true)
                 } else if sessionID == current {
                     if error is URLError { serverHealth = nil; serverStatusMessage = Self.connectionMessage(error) }
                     if saved { showLocalSave(interruption: interruption) } else { showError(failure) }
                 } else {
                     let message = saved ? "Earlier dictation: \(failure)" : "Earlier dictation failed: \(failure)"
-                    if !lastRecordingSavedLocally {
+                    if !lastRecordingSavedLocally, !audioFileMode, !pending.audioFile {
                         errorMessage = message
                         lastDelivery = message
                         lastDeliveryStatus = .failed
                     }
-                    if !activity.isBusy, !lastRecordingSavedLocally { showError(message) }
+                    if !activity.isBusy, !lastRecordingSavedLocally, !audioFileMode, !pending.audioFile { showError(message) }
                     else { announceOutcome(message, .failure) }
                 }
                 refreshHistory()
             }
         }
         pending.task = task
+        guard !pending.audioFile else { return }
         // Even a failed/cancelled middle take must preserve the ordering link
         // to earlier deliveries for every later take.
         deliveryTail = Task {
             await precedingDelivery?.value
             await task.value
         }
+    }
+
+    private func settle(_ receipt: DeliveryReceipt, for pending: PendingDictation, id: UUID) async {
+        pending.settlingReceipt = true
+        saveReceipt(receipt, for: pending)
+        do {
+            try await pending.client.delivery(id, receipt: receipt)
+            pending.resolved = true
+        } catch { continuationAnchors.removeAll { $0.generationID == id } }
+    }
+
+    /// Resolve the file output independently of the server's text pipeline.
+    /// A cancel during export or a temporary paste lease still gets its Undo window.
+    private func deliverAudio(_ pending: PendingDictation, since baseline: Int) async -> DeliveryReceipt {
+        let gate = pending.gate
+        var receipt = DeliveryReceipt(status: "cancelled", message: "Saved to history. Audio not copied.")
+        await gate.waitForDecision()
+        if gate.state == .deliver {
+            do {
+                let file = try await AudioFileExport.export(pending.spool)
+                repeat {
+                    await gate.waitForDecision()
+                    guard gate.state == .deliver else { break }
+                    do {
+                        try await publishAudio(file, since: baseline) {
+                            self.latestAudioRequest == pending.session && gate.beginDelivery()
+                        }
+                        receipt = DeliveryReceipt(status: "copied", message: "Audio copied")
+                    } catch ClipboardCopyError.cancelled where gate.state == .undoPending {
+                        continue
+                    }
+                    break
+                } while !Task.isCancelled
+            } catch {
+                await gate.waitForDecision()
+                if gate.state != .historyOnly {
+                    let reason = (error as? ClipboardCopyError)?.localizedDescription ?? "Could not prepare the audio file."
+                    receipt = DeliveryReceipt(status: "failed", message: reason)
+                }
+            }
+        }
+        // No later click can change this receipt, even when copying failed.
+        _ = gate.beginDelivery()
+        guard sessionID == pending.session, !isShuttingDown, !Task.isCancelled else { return receipt }
+        let copied = receipt.status == "copied"
+        let failed = receipt.status == "failed"
+        let short = copied ? "Audio copied" : failed ? "Audio not copied" : "Kept in History"
+        lastDelivery = receipt.message ?? short
+        lastDeliveryStatus = copied ? .copied : failed ? .failed : .kept
+        audioCopyFeedback = AudioCopyFeedback(message: short, succeeded: !failed)
+        hudProgressText = nil
+        statusMessage = pending.upload == nil ? "Saved on this Mac" : "Transcribing in background…"
+        attentionPresented = true
+        activity = failed ? .failed : .success
+        announceOutcome(lastDelivery, failed ? .failure : .success)
+        dismissHUDAfter(seconds: failed ? 3 : 1.7, clearAttention: true)
+        return receipt
     }
 
     private static func resolve(_ destination: InsertionDestination, isTest: Bool,
@@ -1603,7 +1795,7 @@ final class InlayController: ObservableObject {
     }
 
     private func applyProgress(_ generation: GenerationRecord, session: UUID) {
-        guard sessionID == session, !isCapturing else { return }
+        guard sessionID == session, !isCapturing, !audioFileMode else { return }
         let modelStage: HUDModelState.Stage? = switch generation.status {
         case .transcribing: .speech
         case .proofreading: .proofreading
@@ -1710,7 +1902,7 @@ final class InlayController: ObservableObject {
         }
         // An older server delivery still gets its receipt and History entry,
         // but cannot replace a newer take displayed as saved on this Mac.
-        if sessionID == session || !lastRecordingSavedLocally {
+        if sessionID == session || (!lastRecordingSavedLocally && !audioFileMode) {
             lastRecordingSavedLocally = false
             lastTranscript = transcript
             lastAudioSeconds = record.audioSeconds
@@ -1785,6 +1977,10 @@ final class InlayController: ObservableObject {
         statusMessage = "Saved on this Mac"
         lastDelivery = interruption.map { "Recording interrupted: \($0) The captured audio is saved on this Mac." }
             ?? "Inlay will transcribe this recording when its server is ready."
+        if let audioCopyFeedback {
+            lastDelivery = "\(audioCopyFeedback.message). \(lastDelivery)"
+            return
+        }
         errorMessage = nil; hudProgressText = nil
         activity = .success; attentionPresented = true
         announceOutcome(statusMessage, .attention)
@@ -1793,6 +1989,9 @@ final class InlayController: ObservableObject {
     }
 
     private func showError(_ message: String) {
+        audioCopyFeedback = nil
+        audioFileMode = false
+        attentionPresented = false
         lastRecordingSavedLocally = false
         hudProgressText = nil
         recordingFeedback.reset()
@@ -1809,10 +2008,13 @@ final class InlayController: ObservableObject {
             guard let self, !activity.isBusy, !isUndoPending else { return }
             if clearAttention { attentionPresented = false }
             // A newer take's result was shown; return the HUD to earlier work.
-            if !lastRecordingSavedLocally, let earlier = pendingDictations.last { showEarlierDictation(earlier); return }
+            if !lastRecordingSavedLocally, let earlier = foregroundPending { showEarlierDictation(earlier); return }
             onHUDVisibility?(false)
             recordingFeedback.reset()
-            if (activity == .success || activity == .failed), !attentionPresented { activity = .idle; statusMessage = isServerReady ? "Ready when you are" : serverStatusMessage }
+            if (activity == .success || activity == .failed), !attentionPresented {
+                activity = .idle
+                if !transcribingInBackground { statusMessage = isServerReady ? "Ready when you are" : serverStatusMessage }
+            }
         }
     }
 
@@ -1831,6 +2033,7 @@ final class InlayController: ObservableObject {
     }
 
     private func restForSystem() {
+        latestAudioRequest = nil
         stopShortcutCheck()
         closeCancelledDeliveries()
         // Salvage a live take (best effort before suspend) and leave sealed

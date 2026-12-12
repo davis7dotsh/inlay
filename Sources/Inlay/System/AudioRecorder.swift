@@ -315,6 +315,10 @@ final class RecordingWriter: @unchecked Sendable {
     private let onError: (String) -> Void
     private var file: FileHandle?
     private var originalFile: FileHandle?
+    // Retain at most one second of already-owned buffers in memory while
+    // the server decides whether this take archives the original stream.
+    private var awaitingOriginal = false
+    private var initialBuffers: [AVAudioPCMBuffer] = []
     private var originalBytes: Int64 = 0
     private var failure: Error?
     private var frames: AVAudioFramePosition = 0
@@ -324,7 +328,7 @@ final class RecordingWriter: @unchecked Sendable {
     private var meter = AudioLevelMeter()
     private var meterSumSquares = 0.0
     private var meterFrames = 0
-    private let meterWindowFrames = 800 // 50 ms at the 16 kHz inference rate.
+    private let meterWindowFrames = 400 // 25 ms at the 16 kHz inference rate.
     /// Checkpoint every ten seconds of processed audio, off the input thread.
     private let syncFrames: AVAudioFramePosition = 160_000
     private var maximumFrames: AVAudioFramePosition { AVAudioFramePosition(16_000 * spool.maximumSeconds) }
@@ -360,28 +364,26 @@ final class RecordingWriter: @unchecked Sendable {
 
         // The upload format is float32; InputOnlyAudioUnit negotiates it. Any
         // other input still records speech, just without the archival copy.
-        let keepsOriginal = preserveOriginalAudio
+        awaitingOriginal = preserveOriginalAudio
             && inputFormat.commonFormat == .pcmFormatFloat32
             && OriginalAudioPolicy.isArchivable(sampleRate: inputFormat.sampleRate,
                                                 channels: Int(inputFormat.channelCount))
-        func open(_ url: URL) throws -> FileHandle {
-            guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-                throw AudioRecordingError.processing("The recording file could not be created.")
-            }
-            return try FileHandle(forWritingTo: url)
-        }
-        file = try open(spool.inferenceURL)
-        // Persist the PCM directory entry before accepting any microphone data.
-        try RecordingSpool.syncDirectory(spool.directory)
-        if keepsOriginal {
+        // Start the input unit immediately. The bounded PCM queue below
+        // serializes the very first sample behind durable file setup.
+        queue.async { [self] in
             do {
-                originalFile = try open(spool.originalURL)
-                try spool.update {
-                    $0.originalSampleRate = Int(inputFormat.sampleRate)
-                    $0.originalChannels = Int(inputFormat.channelCount)
-                }
-            } catch { omitOriginal() }
+                try spool.prepare()
+                file = try open(spool.inferenceURL)
+                try RecordingSpool.syncDirectory(spool.directory)
+            } catch { fail(error) }
         }
+    }
+
+    private func open(_ url: URL) throws -> FileHandle {
+        guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw AudioRecordingError.processing("The recording file could not be created.")
+        }
+        return try FileHandle(forWritingTo: url)
     }
 
     func append(_ source: AVAudioPCMBuffer) {
@@ -510,7 +512,11 @@ final class RecordingWriter: @unchecked Sendable {
             try write(output)
             // The original is optional. A format/size/storage problem with
             // it must not interrupt transcription or shrink saved speech.
-            do { try writeOriginal(input) } catch { omitOriginal() }
+            do {
+                try prepareOriginal()
+                if awaitingOriginal { initialBuffers.append(input) }
+                else { try writeOriginal(input) }
+            } catch { omitOriginal() }
             if unsyncedFrames >= syncFrames {
                 try checkpoint()
                 unsyncedFrames = 0
@@ -519,6 +525,7 @@ final class RecordingWriter: @unchecked Sendable {
     }
 
     private func flushConverter() throws {
+        do { try prepareOriginal() } catch { omitOriginal() }
         guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_096) else {
             throw AudioRecordingError.conversionUnavailable
         }
@@ -583,6 +590,21 @@ final class RecordingWriter: @unchecked Sendable {
         if let originalFile {
             do { try RecordingSpool.fullSync(originalFile.fileDescriptor) } catch { omitOriginal() }
         }
+    }
+
+    private func prepareOriginal() throws {
+        guard awaitingOriginal else { return }
+        let enabled = spool.acceptsOriginal
+        guard enabled != nil || inputFrames > AVAudioFramePosition(inputFormat.sampleRate) else { return }
+        awaitingOriginal = false
+        defer { initialBuffers.removeAll() }
+        guard enabled == true else { return }
+        originalFile = try open(spool.originalURL)
+        try spool.update {
+            $0.originalSampleRate = Int(inputFormat.sampleRate)
+            $0.originalChannels = Int(inputFormat.channelCount)
+        }
+        for buffer in initialBuffers { try writeOriginal(buffer) }
     }
 
     private func omitOriginal() {

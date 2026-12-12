@@ -6,6 +6,7 @@ public struct InlayConfiguration: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public var holdKey: String
     public var activationMode: String
+    public var audioShortcutEnabled: Bool
     public var launchAtLogin: Bool
     /// What happens to system output while recording: none, mute, or duck.
     public var recordingOutputAudio: String
@@ -18,12 +19,13 @@ public struct InlayConfiguration: Codable, Equatable, Sendable {
     public static let `default` = InlayConfiguration()
 
     public init(holdKey: String = InlayConfiguration.defaultHoldKey, activationMode: String = "hold", launchAtLogin: Bool = true,
-                recordingOutputAudio: String = "none", dictationSoundsEnabled: Bool = true,
+                audioShortcutEnabled: Bool = true, recordingOutputAudio: String = "none", dictationSoundsEnabled: Bool = true,
                 customTriggerKeyCode: Int? = nil, preserveClipboard: Bool = false,
                 microphones: MicrophonePreferences = MicrophonePreferences()) {
         schemaVersion = 1
         self.holdKey = holdKey
         self.activationMode = activationMode
+        self.audioShortcutEnabled = audioShortcutEnabled
         self.launchAtLogin = launchAtLogin
         self.recordingOutputAudio = recordingOutputAudio
         self.dictationSoundsEnabled = dictationSoundsEnabled
@@ -33,7 +35,7 @@ public struct InlayConfiguration: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, holdKey, activationMode, launchAtLogin, recordingOutputAudio
+        case schemaVersion, holdKey, activationMode, audioShortcutEnabled, launchAtLogin, recordingOutputAudio
         case dictationSoundsEnabled, customTriggerKeyCode, preserveClipboard, microphones
     }
 
@@ -70,6 +72,7 @@ public struct InlayConfiguration: Codable, Equatable, Sendable {
         self.init(holdKey: holdKey,
                   activationMode: activationMode,
                   launchAtLogin: try values.value(Bool.self, for: .launchAtLogin, default: true),
+                  audioShortcutEnabled: try values.value(Bool.self, for: .audioShortcutEnabled, default: true),
                   recordingOutputAudio: recordingOutputAudio,
                   dictationSoundsEnabled: try values.value(Bool.self, for: .dictationSoundsEnabled, default: true),
                   customTriggerKeyCode: customTriggerKeyCode,

@@ -182,7 +182,7 @@ struct HotkeyMonitorEnvironment {
             flags: { CGEventSource.flagsState(.hidSystemState) },
             now: { ProcessInfo.processInfo.systemUptime },
             createTap: { monitor in
-                let mask = [CGEventType.flagsChanged, .keyDown, .keyUp, .leftMouseDown, .rightMouseDown]
+                let mask = [CGEventType.flagsChanged, .keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
                     .reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
                 guard let tap = CGEvent.tapCreate(
                     tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
@@ -247,6 +247,7 @@ final class HotkeyMonitor {
     /// is only committed when the controller confirms the recording began;
     /// otherwise a rejected start would leave a phantom latch.
     var onPress: (() -> Bool)?
+    var onToggleAudio: (() -> Void)?
     var onRelease: (() -> Void)?
     var onCancel: (() -> Void)?
     /// Tap health, not a claim that a particular key event was delivered.
@@ -254,7 +255,11 @@ final class HotkeyMonitor {
     /// Set only during an explicit, bounded shortcut check. No persistent log.
     var onDiagnostic: ((String) -> Void)?
 
-    /// An accepted Fn hold is dedicated push-to-talk, not a modifier chord.
+    var audioShortcutEnabled = true
+    /// The initial output is available synchronously to onPress.
+    private(set) var startsWithAudio = false
+
+    /// An accepted Fn hold is dedicated push-to-talk.
     /// Views use this same state to leave Escape available to the focused app.
     /// A double-tap take is latched, so Fn shortcuts during it stay ordinary.
     var isHoldingFn: Bool { mode == .hold && key == .fn && customKeyCode == nil && physicalDown && active }
@@ -313,6 +318,13 @@ final class HotkeyMonitor {
     private var blockedUntilRelease = false
     private var awaitingObservedRelease = false
     private var lastTapAt: TimeInterval?
+
+    /// Snapshot eligibility at Fn down. A Control press used to start audio
+    /// or perform a shortcut cannot also toggle output on release.
+    private enum ControlTap: Equatable {
+        case disabled, ready, pending(CGKeyCode), consumed
+    }
+    private var controlTap = ControlTap.disabled
 
     init(environment: HotkeyMonitorEnvironment = .live) {
         self.environment = environment
@@ -382,6 +394,8 @@ final class HotkeyMonitor {
             if code == key.keyCode,
                type == .keyUp || (type == .flagsChanged && !key.isDown(in: event.flags)) {
                 release()
+            } else if controlTap != .disabled {
+                trackControlTap(type: type, code: code, flags: event.flags)
             }
             return
         }
@@ -449,11 +463,48 @@ final class HotkeyMonitor {
         }
     }
 
+    private static func hasSingleControl(_ flags: CGEventFlags) -> Bool {
+        flags.intersection(customKeyChordFlags) == .maskControl
+            && !(HoldKey.leftControl.isDown(in: flags) && HoldKey.rightControl.isDown(in: flags))
+    }
+
+    private func trackControlTap(type: CGEventType, code: CGKeyCode, flags: CGEventFlags) {
+        let isControl = code == HoldKey.leftControl.keyCode || code == HoldKey.rightControl.keyCode
+        // Only flagsChanged drives Control. Ignore companion key events and
+        // repeated Fn edges, which some keyboards send after the modifier.
+        if type == .flagsChanged, isControl {
+            if !flags.contains(.maskControl) {
+                let toggle = controlTap == .pending(code)
+                controlTap = .ready
+                if toggle { toggleAudio() }
+            } else if Self.hasSingleControl(flags), controlTap == .ready || controlTap == .pending(code) {
+                controlTap = .pending(code)
+            } else {
+                controlTap = .consumed
+            }
+            return
+        }
+        if (type == .keyDown || type == .keyUp || type == .flagsChanged), isControl || code == key.keyCode { return }
+        // Any intervening shortcut, including Control-click and zoom, belongs
+        // to the foreground app. It never cancels the recording.
+        if case .pending = controlTap { controlTap = .consumed }
+    }
+
+    private func toggleAudio() {
+        if let onDiagnostic {
+            onDiagnostic("Control tap recognized. Switched between text and audio.")
+        } else {
+            onToggleAudio?()
+        }
+    }
+
     private func beginHold(flags: CGEventFlags) {
         guard !physicalDown else { return }
         physicalDown = true
         armWatchdog()
-        guard !blockedUntilRelease, !key.hasOtherModifiers(in: flags) else {
+        let allowsAudio = key == .fn && mode == .hold && audioShortcutEnabled
+        let audio = allowsAudio && Self.hasSingleControl(flags)
+        guard !blockedUntilRelease, audio || !key.hasOtherModifiers(in: flags) else {
             blockCurrentHold()
             return
         }
@@ -464,6 +515,10 @@ final class HotkeyMonitor {
         if key == .fn {
             // Fn is a dedicated push-to-talk edge: start in this event turn.
             // Once accepted, ordinary input cannot interrupt the hold.
+            if allowsAudio {
+                startsWithAudio = audio
+                controlTap = audio ? .consumed : .ready
+            }
             acceptPress()
         } else {
             schedulePress()
@@ -518,7 +573,8 @@ final class HotkeyMonitor {
         onDiagnostic?(key == .fn ? "Hold accepted immediately." : "Hold accepted after 180 ms.")
         // A hold stays active even if no take starts, so its release still
         // reaches the controller (for example, to finish a shortcut check).
-        _ = onPress?()
+        if controlTap != .disabled { onDiagnostic?(startsWithAudio ? "Output: audio file." : "Output: text.") }
+        if onPress?() == false, onDiagnostic == nil { controlTap = .disabled }
     }
 
     private func ensureListeningAccess() -> Bool {
@@ -554,6 +610,11 @@ final class HotkeyMonitor {
         // the first edge of a press may register a double-tap.
         let wasDown = physicalDown
         let wasBlocked = blockedUntilRelease
+        // Releasing Fn before Control commits a clean tap exactly once,
+        // including when the watchdog detects the release first.
+        if isHoldingFn, case .pending = controlTap { toggleAudio() }
+        controlTap = .disabled
+        startsWithAudio = false
         pendingPress?.cancel()
         pendingPress = nil
         pendingPressID = nil
@@ -749,6 +810,8 @@ final class HotkeyMonitor {
     }
 
     private func reset(cancelActive: Bool, keepLatch: Bool = false) {
+        controlTap = .disabled
+        startsWithAudio = false
         pendingPress?.cancel()
         pendingPress = nil
         pendingPressID = nil

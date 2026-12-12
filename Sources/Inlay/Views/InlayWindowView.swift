@@ -169,7 +169,7 @@ struct DictationPage: View {
                 HStack(spacing: 20) {
                     InlayHoldKeyCap(key: controller.shortcut,
                                     titleOverride: controller.customTriggerKeyCode.flatMap { HoldKey.customKeyTitle(CGKeyCode($0)) },
-                                    isPressed: controller.isRecording)
+                                    isPressed: controller.isCapturing)
                     Text("\(controller.activationMode.actionVerb.capitalized) to dictate.")
                         .font(.system(size: 28, weight: .medium))
                         .tracking(-0.7)
@@ -250,14 +250,14 @@ struct DictationPage: View {
     @ViewBuilder private var transcript: some View {
         if controller.isBusy && !showsSavedTake {
             HStack(spacing: 20) {
-                if controller.isRecording {
-                    RecordingWaveform(feedback: controller.recordingFeedback, height: 34)
+                if controller.isCapturing {
+                    RecordingRibbon(feedback: controller.recordingFeedback, height: 34)
                 } else {
                     ProgressView().controlSize(.small).frame(width: 51)
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(controller.statusMessage).font(.headline)
-                    if controller.isRecording {
+                    Text(controller.transcribingInBackground ? "Transcribing in background…" : controller.statusMessage).font(.headline)
+                    if controller.isCapturing {
                         HStack {
                             RecordingElapsedTime(feedback: controller.recordingFeedback)
                             Text(controller.recordingInputName ?? controller.selectedInputName)
@@ -268,9 +268,11 @@ struct DictationPage: View {
                     }
                 }
                 Spacer()
-                Button { controller.cancelDictation() } label: { Image(systemName: "xmark") }
-                    .help(controller.isCapturing ? "Stop recording without pasting it. A usable dictation is kept in History" : "Cancel processing this dictation")
-                    .accessibilityLabel(controller.isCapturing ? "Cancel recording" : "Cancel dictation")
+                if !controller.transcribingInBackground {
+                    Button { controller.cancelDictation() } label: { Image(systemName: "xmark") }
+                        .help(controller.isCapturing ? "Stop recording without pasting it. A usable dictation is kept in History" : "Cancel processing this dictation")
+                        .accessibilityLabel(controller.isCapturing ? "Cancel recording" : "Cancel dictation")
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if showsSavedTake {

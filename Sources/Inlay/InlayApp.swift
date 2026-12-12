@@ -234,13 +234,20 @@ final class InlayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 }
 
 enum DictationPanelLayout {
+    static let inset: CGFloat = 12
+
     static var contentSize: NSSize {
-        NSSize(width: DictationHUD.width + 36, height: DictationHUD.height + DictationHUD.noticeHeight + 36)
+        NSSize(width: DictationHUD.width + 2 * inset, height: DictationHUD.height + DictationHUD.noticeHeight + 2 * inset)
     }
 
-    static func windowFrame(from frame: NSRect, showsNotice: Bool, compact: Bool = false) -> NSRect {
+    static func windowFrame(from frame: NSRect, showsNotice: Bool, compact: Bool = false, capturing: Bool = false, confirmed: Bool = false) -> NSRect {
         let height = contentSize.height - (showsNotice ? 0 : DictationHUD.noticeHeight)
-        let width = compact && !showsNotice ? DictationHUD.height + 36 : contentSize.width
+        let width: CGFloat
+        if showsNotice { width = contentSize.width }
+        else if compact { width = DictationHUD.height + 2 * inset }
+        else if confirmed { width = DictationHUD.confirmationWidth + 2 * inset }
+        else if capturing { width = DictationHUD.recordingWidth + 2 * inset }
+        else { width = contentSize.width }
         return NSRect(x: frame.midX - width / 2, y: frame.maxY - height, width: width, height: height)
     }
 
@@ -255,15 +262,16 @@ private final class DictationPanel: NSPanel {
     private let presentation = DictationHUDPresentation()
     private var noticeSubscription: AnyCancellable?
     private var activitySubscription: AnyCancellable?
-    private var attentionSubscription: AnyCancellable?
     private var compactTask: Task<Void, Never>?
     private var activity: DictationActivity = .idle
     private var showsAttention = false
+    private var confirmsCopy = false
     private var showsNotice = false
     private var compact = false
 
     init(controller: InlayController) {
-        let hostingView = NSHostingView(rootView: DictationHUD(controller: controller, presentation: presentation).padding(18))
+        let hostingView = NSHostingView(rootView: DictationHUD(controller: controller, presentation: presentation)
+            .padding(DictationPanelLayout.inset))
         hostingView.sizingOptions = []
         hostedHUD = hostingView
         let initialFrame = DictationPanelLayout.windowFrame(
@@ -292,14 +300,15 @@ private final class DictationPanel: NSPanel {
             .map { notice, persistenceError in notice != nil || persistenceError != nil }
             .removeDuplicates()
             .sink { [weak self] visible in self?.setNoticeVisible(visible) }
-        activitySubscription = controller.$activity.removeDuplicates().sink { [weak self] activity in
-            self?.activity = activity
-            self?.updateCompactState()
-        }
-        attentionSubscription = controller.$attentionPresented.removeDuplicates().sink { [weak self] presented in
-            self?.showsAttention = presented
-            self?.updateCompactState()
-        }
+        activitySubscription = controller.$activity
+            .combineLatest(controller.$attentionPresented, controller.$lastDeliveryStatus)
+            .sink { [weak self] activity, attention, delivery in
+                guard let self else { return }
+                self.activity = activity
+                showsAttention = attention
+                confirmsCopy = DictationHUD.confirmsCopy(activity, delivery)
+                updateCompactState()
+            }
     }
 
     override var canBecomeKey: Bool { false }
@@ -314,13 +323,15 @@ private final class DictationPanel: NSPanel {
     }
 
     private func updateFrame() {
-        setFrame(DictationPanelLayout.windowFrame(from: frame, showsNotice: showsNotice, compact: compact), display: false)
+        setFrame(DictationPanelLayout.windowFrame(from: frame, showsNotice: showsNotice,
+                                                   compact: compact && !confirmsCopy, capturing: activity.isCapturing,
+                                                   confirmed: compact && confirmsCopy), display: false)
         hostedHUD.frame = DictationPanelLayout.contentFrame(in: frame.size)
     }
 
     private func updateCompactState() {
         compactTask?.cancel()
-        if activity.isBusy || showsAttention {
+        if activity.isBusy || (showsAttention && !confirmsCopy) {
             compact = false
             updateFrame()
         } else {

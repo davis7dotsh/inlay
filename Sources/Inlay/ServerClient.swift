@@ -230,16 +230,60 @@ extension ServerClient {
     }
 
     func audio(_ id: UUID, kind: AudioKind) async throws -> URL {
-        let filename = "\(kind.rawValue).wav"
+        try await previewArtifact(id, filename: "\(kind.rawValue).wav")
+    }
+
+    func wisprFlowArtifact(_ id: UUID, filename: WisprFlowArtifactName) async throws -> URL {
+        try await previewArtifact(id, filename: filename.rawValue)
+    }
+
+    func downloadAudioForCopy(_ record: GenerationRecord) async throws -> URL {
+        // Use only known artifact paths. Never publish a reusable preview URL:
+        // opening another preview would replace the file being pasted.
+        if let source = record.importedSource, source.artifactNames.contains(.sourceWAV) {
+            let filename = WisprFlowArtifactName.sourceWAV
+            return try await downloadArtifact(record.id, filename: filename.rawValue) { temporary in
+                let manifest = try Self.wisprFlowArtifactManifest(filename: filename, url: temporary)
+                guard manifest.sha256 == source.artifactSHA256[filename.rawValue] else { throw ServerClientError.invalidResponse }
+                return try AudioFileExport.storeDownload(temporary)
+            }
+        }
+        func copy(_ kind: AudioKind, _ artifact: AudioArtifact) async throws -> URL {
+            try await downloadArtifact(record.id, filename: "\(kind.rawValue).wav") { temporary in
+                let bytes = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                guard let bytes, Int64(bytes) == artifact.byteCount else { throw ServerClientError.invalidResponse }
+                return try AudioFileExport.storeDownload(temporary)
+            }
+        }
+        if let original = record.originalAudio {
+            do { return try await copy(.original, original) }
+            catch ServerClientError.rejected(404, _, _) where record.inferenceAudio != nil {
+                // The original was purged after the detail pane loaded.
+            }
+        }
+        guard let speech = record.inferenceAudio else { throw ServerClientError.invalidResponse }
+        return try await copy(.inference, speech)
+    }
+
+    private func downloadArtifact(_ id: UUID, filename: String, store: (URL) throws -> URL) async throws -> URL {
+        try Task.checkCancellation()
         let (temporary, response) = try await session.download(for: request(path: "v1/generations/\(id)/artifacts/\(filename)"))
+        defer { try? FileManager.default.removeItem(at: temporary) }
         try Self.validate(response)
-        let directory = InlayTemporaryDirectory.url.appendingPathComponent("Inlay-remote-preview", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let destination = directory.appendingPathComponent("\(id)-\(filename)")
-        try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.moveItem(at: temporary, to: destination)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
-        return destination
+        try Task.checkCancellation()
+        return try store(temporary)
+    }
+
+    private func previewArtifact(_ id: UUID, filename: String) async throws -> URL {
+        try await downloadArtifact(id, filename: filename) { temporary in
+            let directory = InlayTemporaryDirectory.url.appendingPathComponent("Inlay-remote-preview", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let destination = directory.appendingPathComponent("\(id)-\(filename)")
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: temporary, to: destination)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+            return destination
+        }
     }
 
     func events(_ id: UUID, onUpdate: @escaping @Sendable (GenerationRecord) async -> Void) async throws -> GenerationRecord {

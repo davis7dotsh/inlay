@@ -17,6 +17,8 @@ enum InlayPalette {
     static let accentInk = adaptive(light: 0xB44634, dark: 0xA7D6F5, contrastLight: 0x963325, contrastDark: 0xD2ECFF)
     static let onAccent = adaptive(light: 0xFFFFFF, dark: 0x192C3A)
     static let glassTint = adaptive(light: 0xF8F6F2, dark: 0x223949)
+    static let ribbon = adaptive(light: 0x79B5EF, dark: 0x92CDFB, contrastLight: 0x216AA5, contrastDark: 0xCBE9FF)
+    static let audioFile = adaptive(light: 0x286AB2, dark: 0x96CAFF, contrastLight: 0x14538D, contrastDark: 0xCEEBFF)
     static let success = Color(nsColor: .systemGreen)
     static let warning = adaptive(light: 0xA65A00, dark: 0xFF9F0A, contrastLight: 0x8A4A00, contrastDark: 0xFFB340)
 
@@ -255,17 +257,12 @@ struct InlayFloatingSurface: ViewModifier {
                 .background(InlayPalette.surface, in: shape)
                 .overlay { shape.strokeBorder(InlayPalette.ink.opacity(0.35), lineWidth: 1) }
         } else if #available(macOS 26.0, *) {
-            if colorScheme == .dark {
-                // Keep the live logo/meter/clock outside the compositor's glass
-                // layer. A tinted glass effect on the entire HUD can drop all
-                // foreground drawing on newer macOS renderers.
-                content.background {
-                    shape.fill(InlayPalette.glassTint.opacity(0.5))
-                        .glassEffect(.regular, in: shape)
-                        .overlay { shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.5) }
-                }
-            } else {
-                content.glassEffect(.regular, in: shape)
+            // Keep live content outside the compositor's glass layer. Tinted
+            // glass on the entire HUD can drop foreground drawing in dark mode.
+            content.background {
+                shape.fill(InlayPalette.glassTint.opacity(colorScheme == .dark ? 0.5 : 0.12))
+                    .glassEffect(.regular, in: shape)
+                    .overlay { shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.5) }
             }
         } else {
             content
@@ -387,56 +384,78 @@ struct InlayHoldKeyCap: View {
     }
 }
 
-struct LiveWaveform: View {
-    var levels: [Float]
-    var color: Color = InlayPalette.accent
-    var height: CGFloat = 28
+/// Both silhouettes follow the microphone history. The lighter trail shows the
+/// same signal a few samples earlier, with no independent motion during silence.
+struct RecordingRibbon: View {
+    @ObservedObject var feedback: RecordingFeedback
+    var height: CGFloat = 24
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var barHeights: [CGFloat] {
-        let recent = Array(levels.suffix(9))
-        let history = Array(repeating: Float(0), count: 9 - recent.count) + recent
-        return history.map { level in
-            let normalized = level.isFinite ? min(1, max(0, level)) : 0
-            return 3 + max(0, height - 3) * CGFloat(normalized)
-        }
-    }
-
     var body: some View {
-        let heights = barHeights
-        HStack(spacing: 3) {
-            ForEach(heights.indices, id: \.self) { index in
-                Capsule()
-                    .fill(color)
-                    .frame(width: 3, height: heights[index])
-            }
+        let sequence = feedback.levelSequence
+        ZStack {
+            Ribbon(levels: feedback.levels, sequence: sequence, delay: 2.8)
+                .fill(InlayPalette.ribbon.opacity(0.35))
+            Ribbon(levels: feedback.levels, sequence: sequence, delay: 0)
+                .fill(InlayPalette.ribbon)
         }
-        .frame(width: 51, height: height)
-        .animation(reduceMotion ? nil : .linear(duration: 0.05), value: heights)
+        .frame(width: 56, height: height)
+        .animation(reduceMotion ? nil : .linear(duration: 0.025), value: sequence)
         .accessibilityHidden(true)
     }
-}
 
-struct RecordingWaveform: View {
-    @ObservedObject var feedback: RecordingFeedback
-    var color: Color = InlayPalette.accent
-    var height: CGFloat = 28
+    private struct Ribbon: Shape {
+        let levels: [Float]
+        let sequence: Double
+        let delay: Double
+        var animatableData: Double
 
-    var body: some View {
-        LiveWaveform(levels: feedback.levels, color: color, height: height)
+        init(levels: [Float], sequence: Double, delay: Double) {
+            self.levels = levels
+            self.sequence = sequence
+            self.delay = delay
+            animatableData = sequence
+        }
+
+        func path(in rect: CGRect) -> Path {
+            // Scroll the sampling window by one position between 25 ms updates.
+            let end = Double(levels.count - 1) - delay - min(1, max(0, sequence - animatableData))
+            let steps = max(1, Int(rect.width))
+            var path = Path()
+            var bottom: [CGPoint] = []
+            for step in 0...steps {
+                let x = Double(step) / Double(steps)
+                let index = max(0, end - (1 - x) * 8.5)
+                let left = Int(index)
+                let right = min(left + 1, levels.count - 1)
+                let mix = (1 - cos(.pi * (index - Double(left)))) / 2
+                let level = Double(levels[left]) + mix * Double(levels[right] - levels[left])
+                let taper = pow(max(0, sin(.pi * x)), 0.65)
+                let halfHeight = 0.6 + (rect.height / 2 - 1.4) * taper * level
+                let top = CGPoint(x: rect.minX + rect.width * x, y: rect.midY - halfHeight)
+                if step == 0 { path.move(to: top) } else { path.addLine(to: top) }
+                bottom.append(CGPoint(x: top.x, y: rect.midY + halfHeight))
+            }
+            for point in bottom.reversed() { path.addLine(to: point) }
+            path.closeSubpath()
+            return path
+        }
     }
 }
 
-/// A clock subscribes to whole seconds, not the meter's twenty samples/second.
+/// A clock subscribes to whole seconds, not individual meter samples.
 struct RecordingElapsedTime: View {
     let feedback: RecordingFeedback
+    var alignment: Alignment = .trailing
     @State private var seconds = 0
 
     var body: some View {
         Text(verbatim: "0:00:00")
             .hidden()
-            .overlay(alignment: .trailing) { Text(inlayDuration(Double(seconds))) }
+            .overlay(alignment: alignment) { Text(inlayDuration(Double(seconds))) }
             .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.9)
             .accessibilityElement(children: .ignore)
             .onReceive(feedback.$elapsedSeconds.removeDuplicates()) { seconds = $0 }
             .accessibilityLabel("Recording time")

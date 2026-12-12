@@ -692,6 +692,8 @@ enum ClipboardCopyError: LocalizedError, Equatable {
     case cancelled
     case changed
     case unavailable
+    case fileUnavailable
+    case snapshotUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -699,6 +701,8 @@ enum ClipboardCopyError: LocalizedError, Equatable {
         case .cancelled: "Dictation was cancelled. Nothing was copied."
         case .changed: "You copied something newer. Your clipboard was left unchanged."
         case .unavailable: "The clipboard could not accept the transcript."
+        case .fileUnavailable: "The audio file could not be copied to the clipboard."
+        case .snapshotUnavailable: "Inlay couldn't preserve the clipboard. Nothing was copied."
         }
     }
 }
@@ -716,7 +720,9 @@ enum DictationClipboard {
         guard expectedCount.map({ OwnedPasteboardRevisions.onlyOwnedChanges(on: pasteboard, since: $0) }) ?? true else {
             return .failure(.changed)
         }
-        let ownedCount = OwnedPasteboardRevisions.prepare(pasteboard)
+        let ownedCount = expectedCount == nil
+            ? pasteboard.prepareForNewContents(with: .currentHostOnly)
+            : OwnedPasteboardRevisions.prepare(pasteboard)
         guard pasteboard.changeCount == ownedCount else { return .failure(.changed) }
         guard pasteboard.writeObjects([item]) else { return .failure(.unavailable) }
         guard pasteboard.changeCount == ownedCount else { return .failure(.changed) }
@@ -724,8 +730,8 @@ enum DictationClipboard {
     }
 }
 
-/// Revisions this app wrote. Queued takes compare the clipboard with the one
-/// at their hold; an earlier take's paste lease or copy is not newer user data.
+/// Only automatic text delivery revisions. Explicit copies (including audio
+/// files) are user changes and must block older takes' clipboard fallbacks.
 @MainActor
 enum OwnedPasteboardRevisions {
     private static var revisions: [NSPasteboard.Name: Set<Int>] = [:]
