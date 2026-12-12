@@ -31,6 +31,10 @@ Use your own model paths if they are already installed. The script builds the se
 
 **Test microphone** needs a ready server and shows a result in Inlay without inserting it. The regular app defaults to Fn/Globe; set macOS **Keyboard → Press Globe key to → Do Nothing** if its system action conflicts.
 
+**Copy a recording on Mac.** With **Fn/Globe** set to **Hold to talk**, tap Control while speaking to switch the whole take to an audio file. Tap again to return to text. You can also hold Control before pressing Globe to start in audio mode. Control-click and other Control shortcuts during a take leave the mode alone. Turn this shortcut off under **This Mac**.
+
+Release Globe and wait for **Audio copied**, then paste into an app that accepts files, such as Codex. Inlay copies an uncompressed WAV from the original mic track when available, otherwise the complete 16 kHz speech track. Transcription continues in History without inserting text. Use **Copy audio** in History to copy any retained recording again. Each copy uses a separate temporary file on this Mac. Inlay cleans up copies older than a day, excluding the one still on the clipboard.
+
 ## Long dictations and recovery
 
 - With an updated app **and server**, a take can run for **up to two hours**. Check **This Mac → Recording limit** before starting. If it shows three minutes, update the running server and its native helpers. Updating only the Mac app leaves an older server’s limit in place. For hands-free recording, use **Start dictation** in the menu bar, or set the shortcut to **Double tap to toggle** under **This Mac**. Finish to paste, or press **×** to keep a usable take in History without pasting.

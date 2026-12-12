@@ -47,6 +47,9 @@ struct TextDeliveryEnvironment {
 /// The injected boundary never needs document contents to confirm caret movement.
 @MainActor
 struct TextDeliveryTransaction {
+    /// Text deliveries already run in order. Only the temporary clipboard
+    /// lease needs to exclude an independently finishing audio export.
+    private(set) static var hasTemporaryPaste = false
     let pasteboard: NSPasteboard
     let environment: TextDeliveryEnvironment
     /// Never leave the transcript on the clipboard as a backup. The user's
@@ -110,7 +113,11 @@ struct TextDeliveryTransaction {
         case .failure(let error): return .failed(reason: error.localizedDescription, label: error.label)
         }
         var clipboard = DeliveryClipboardLease(pasteboard: pasteboard, snapshot: snapshot)
-        defer { clipboard.restore() }
+        Self.hasTemporaryPaste = true
+        defer {
+            clipboard.restore()
+            Self.hasTemporaryPaste = false
+        }
         guard clipboard.write(text, transient: true) else {
             return .failed(reason: "The clipboard changed or could not accept the transcript. Your words are ready to copy.")
         }

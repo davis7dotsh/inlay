@@ -1,5 +1,10 @@
 import Foundation
 
+struct AudioCopyFeedback: Equatable {
+    let message: String
+    let succeeded: Bool
+}
+
 enum DictationActivity: Equatable {
     case idle, starting, recording, transcribing, delivering, success, failed
 

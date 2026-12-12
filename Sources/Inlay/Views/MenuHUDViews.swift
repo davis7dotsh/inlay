@@ -124,8 +124,7 @@ struct FinishedDictationCopy: View {
 
 @MainActor
 final class DictationHUDPresentation: ObservableObject {
-    // A fresh identity restarts the entrance even when a new take interrupts
-    // the previous result. Hiding cancels any pending entrance task.
+    // A fresh identity prevents an old dismissal from hiding a new take.
     @Published var id: UUID?
 }
 
@@ -160,14 +159,16 @@ extension DictationDeliveryStatus {
 }
 
 struct DictationHUD: View {
-    static let width: CGFloat = 200 + (InlayBuild.current.isDevelopment ? 32 : 0)
-    static let height: CGFloat = 44
+    private static let badgeWidth: CGFloat = InlayBuild.current.isDevelopment ? 42 : 0
+    static let width: CGFloat = 200 + badgeWidth
+    static let recordingWidth: CGFloat = 180 + badgeWidth
+    static let confirmationWidth: CGFloat = 114 + badgeWidth
+    static let height: CGFloat = 38
     static let noticeHeight: CGFloat = 30
     static let morphDuration = 0.18
     @ObservedObject var controller: InlayController
     @ObservedObject var presentation: DictationHUDPresentation
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var entered = false
     @State private var expanded = false
 
     var body: some View {
@@ -187,51 +188,47 @@ struct DictationHUD: View {
             }
             .frame(width: Self.width, height: Self.noticeHeight)
         }
-        .task(id: presentation.id) { await enter() }
-        .onChange(of: controller.isUndoPending) { _, pending in
-            guard presentation.id != nil, pending else { return }
-            withAnimation(morphAnimation) { expanded = true }
+        .onChange(of: presentation.id, initial: true) { _, id in
+            if id != nil { expanded = shouldExpand }
         }
-        .onChange(of: controller.activity) { _, activity in
-            guard presentation.id != nil, !activity.isBusy, !controller.attentionPresented, !controller.isUndoPending else { return }
-            withAnimation(morphAnimation) { expanded = false }
+        .onChange(of: shouldExpand) { _, value in
+            guard presentation.id != nil else { return }
+            withAnimation(value ? nil : morphAnimation) { expanded = value }
         }
-        .onChange(of: controller.attentionPresented) { _, presented in
-            guard presentation.id != nil, presented else { return }
-            withAnimation(morphAnimation) { expanded = true }
+        .onChange(of: controller.audioFileMode) { _, _ in
+            guard controller.isCapturing else { return }
+            OutcomeFeedback.announce(modeLabel, sound: nil, soundsEnabled: false)
         }
+    }
+
+    private var shouldExpand: Bool {
+        controller.activity.isBusy || controller.attentionPresented || controller.isUndoPending || controller.audioCopyFeedback != nil
+    }
+
+    static func confirmsCopy(_ activity: DictationActivity, _ delivery: DictationDeliveryStatus) -> Bool {
+        activity == .success && delivery == .copied
+    }
+
+    private var confirmsCopy: Bool {
+        Self.confirmsCopy(controller.activity, controller.lastDeliveryStatus)
+    }
+
+    private var expandedWidth: CGFloat {
+        if confirmsCopy { return Self.confirmationWidth }
+        if controller.isCapturing || (controller.audioFileMode && controller.activity.isBusy && !controller.isUndoPending) {
+            return Self.recordingWidth
+        }
+        return Self.width
     }
 
     private var morphAnimation: Animation? {
         reduceMotion ? nil : .spring(duration: Self.morphDuration, bounce: 0.08)
     }
 
-    private func enter() async {
-        var reset = Transaction(animation: nil)
-        reset.disablesAnimations = true
-        withTransaction(reset) {
-            entered = false
-            expanded = false
-        }
-        guard presentation.id != nil else { return }
-        if reduceMotion {
-            entered = true
-            expanded = controller.activity.isBusy || controller.attentionPresented || controller.isUndoPending
-            return
-        }
-        await Task.yield()
-        guard !Task.isCancelled, presentation.id != nil else { return }
-        withAnimation(.easeOut(duration: 0.06)) { entered = true }
-        // This only stages the visual; microphone startup never waits for it.
-        do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
-        guard !Task.isCancelled, presentation.id != nil else { return }
-        withAnimation(morphAnimation) { expanded = controller.activity.isBusy || controller.attentionPresented || controller.isUndoPending }
-    }
-
     private var capsule: some View {
         ZStack {
             expandedContent
-                .frame(width: Self.width, height: Self.height)
+                .frame(width: expandedWidth, height: Self.height)
                 .opacity(expanded ? 1 : 0)
                 .allowsHitTesting(expanded)
                 .accessibilityHidden(!expanded)
@@ -248,16 +245,16 @@ struct DictationHUD: View {
             .accessibilityHint(controller.activity.isBusy ? "" : !showsSavedTake && result.needsAttention ? "Open Inlay for details" : "Dismiss status")
             .accessibilityIdentifier("hud.circle")
         }
-        .frame(width: expanded ? Self.width : Self.height, height: Self.height)
+        .frame(width: expanded ? expandedWidth : Self.height, height: confirmsCopy ? 32 : Self.height)
         .clipped()
         .modifier(InlayFloatingSurface(cornerRadius: Self.height / 2))
+        .animation(confirmsCopy && !reduceMotion ? .spring(duration: Self.morphDuration, bounce: 0.08) : nil,
+                   value: confirmsCopy)
         .overlay(alignment: .topTrailing) {
             if !expanded && InlayBuild.current.isDevelopment {
                 DevBadge().offset(x: 10, y: -6).allowsHitTesting(false)
             }
         }
-        .scaleEffect(entered ? 1 : 0.25)
-        .opacity(entered ? 1 : 0)
         .onExitCommand {
             if controller.canCancelWithEscape { controller.cancelDictation() }
             else if !controller.activity.isBusy { controller.dismissFeedback() }
@@ -269,42 +266,87 @@ struct DictationHUD: View {
         .accessibilityIdentifier("hud.status")
     }
 
+    private var modeLabel: String { controller.audioFileMode ? "Audio file" : "Text" }
+
     private var expandedContent: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: controller.isCapturing ? 5 : 10) {
             DevBadge()
-            if let deadline = controller.undoDeadline {
+            if confirmsCopy {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(InlayPalette.audioFile)
+                        .accessibilityHidden(true)
+                    Text(controller.audioCopyFeedback?.message ?? "Copied")
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                }
+                .accessibilityIdentifier(controller.audioCopyFeedback == nil ? "hud.copied" : "hud.audio-copy")
+                .transition(reduceMotion ? .identity : .offset(y: 8).combined(with: .opacity))
+            } else if let deadline = controller.undoDeadline {
                 undoContent(deadline: deadline)
+            } else if controller.isCapturing {
+                captureContent
+                cancelButton
+            } else if let feedback = controller.audioCopyFeedback {
+                Image(systemName: feedback.succeeded ? "checkmark" : "exclamationmark.triangle")
+                    .foregroundStyle(feedback.succeeded ? InlayPalette.audioFile : InlayPalette.warning)
+                    .accessibilityHidden(true)
+                Text(feedback.message)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .accessibilityIdentifier("hud.audio-copy")
             } else if controller.attentionPresented, !controller.activity.isBusy {
                 attentionContent
             } else {
-            HStack(spacing: 8) {
-                if controller.isRecording {
-                    RecordingWaveform(feedback: controller.recordingFeedback, height: 23)
-                    RecordingElapsedTime(feedback: controller.recordingFeedback)
-                } else if controller.activity == .starting {
-                    InlayMark(size: 18)
-                    Text("Starting").lineLimit(1)
-                } else if let model = controller.hudModelState {
+                if !controller.audioFileMode, let model = controller.hudModelState {
                     modelProgress(model)
                 } else {
                     ProgressView().controlSize(.small)
                     Text(stageText).lineLimit(1).minimumScaleFactor(0.8)
                 }
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(InlayPalette.muted)
-            Button { controller.cancelDictation() } label: {
-                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-                    .frame(width: 22, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Cancel without pasting. Usable dictations stay in History.")
-            .accessibilityLabel(controller.isCapturing ? "Cancel recording" : "Cancel dictation")
-            .accessibilityIdentifier("hud.cancel")
+                cancelButton
             }
         }
-        .padding(.horizontal, 12)
+        .font(.caption.weight(.medium))
+        .foregroundStyle(InlayPalette.ink)
+        .padding(.leading, 12)
+        .padding(.trailing, controller.isCapturing ? 5 : 12)
+    }
+
+    @ViewBuilder private var captureContent: some View {
+        Image(systemName: controller.audioFileMode ? "doc" : "text.alignleft")
+            .font(.system(size: 16, weight: .medium))
+            .overlay {
+                if controller.audioFileMode {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 7, weight: .bold))
+                        .offset(y: 2)
+                        .accessibilityHidden(true)
+                }
+            }
+            .foregroundStyle(controller.audioFileMode ? InlayPalette.audioFile : InlayPalette.ink)
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: controller.audioFileMode)
+            .frame(width: 20, height: 20)
+            .accessibilityLabel(modeLabel)
+            .accessibilityIdentifier("hud.output")
+        RecordingRibbon(feedback: controller.recordingFeedback)
+        RecordingElapsedTime(feedback: controller.recordingFeedback, alignment: .center)
+            .font(.system(size: 12, weight: .medium))
+            .frame(maxWidth: .infinity)
+    }
+
+    private var cancelButton: some View {
+        Button { controller.cancelDictation() } label: {
+            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                .frame(width: 28, height: 28)
+                .background(InlayPalette.ink.opacity(0.07), in: Circle())
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(controller.audioFileMode ? "Cancel without copying. Usable recordings stay in History." :
+              "Cancel without pasting. Usable dictations stay in History.")
+        .accessibilityLabel(controller.isCapturing ? "Cancel recording" : "Cancel dictation")
+        .accessibilityIdentifier("hud.cancel")
     }
 
     /// A normal stage looks as it always has; elapsed time appears only once it
@@ -357,7 +399,8 @@ struct DictationHUD: View {
                 .font(.caption.weight(.medium))
                 .buttonStyle(.plain)
                 .lineLimit(1)
-                .accessibilityHint("Finish the captured portion at the original cursor if it can still be verified. Does not restart the microphone.")
+                .accessibilityHint(controller.undoCopiesAudio ? "Copy the captured audio file without restarting the microphone." :
+                                    "Finish the captured portion at the original cursor if it can still be verified. Does not restart the microphone.")
                 .accessibilityIdentifier("hud.undo-cancel")
             Spacer(minLength: 0)
             Button { controller.keepCancelledTake() } label: {
@@ -366,10 +409,14 @@ struct DictationHUD: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Keep in History without pasting")
-            .accessibilityLabel("Keep in History without pasting")
+            .help(keepLabel)
+            .accessibilityLabel(keepLabel)
             .accessibilityIdentifier("hud.keep-cancelled")
         }
+    }
+
+    private var keepLabel: String {
+        controller.undoCopiesAudio ? "Keep in History without copying" : "Keep in History without pasting"
     }
 
     private var attentionContent: some View {
@@ -382,7 +429,7 @@ struct DictationHUD: View {
                 .foregroundStyle(InlayPalette.muted)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-            if !showsSavedTake, result != .copied, !controller.lastTranscript.isEmpty {
+            if !controller.audioFileMode, !showsSavedTake, result != .copied, !controller.lastTranscript.isEmpty {
                 Button {
                     controller.copyLastTranscript()
                     if controller.lastDeliveryStatus == .copied { controller.dismissFeedback() }
@@ -445,7 +492,8 @@ struct DictationHUD: View {
     }
 
     private var hudLabel: String {
-        if controller.isUndoPending { return "Undo cancel · Saving to history without pasting" }
+        if controller.isUndoPending { return "Undo cancel · \(keepLabel)" }
+        if let feedback = controller.audioCopyFeedback { return feedback.message }
         return switch controller.activity {
         case .idle: "Ready"
         case .starting: "Starting microphone"
@@ -458,12 +506,16 @@ struct DictationHUD: View {
     }
 
     private var stageText: String {
+        if controller.audioFileMode { return "Preparing audio" }
         let stage = controller.hudProgressText ?? hudLabel
         return controller.pendingDictationCount > 1
             ? "\(stage) · \(controller.pendingDictationCount - 1) more" : stage
     }
 
     private var processingLabel: String {
+        if let feedback = controller.audioCopyFeedback { return feedback.message }
+        if controller.isCapturing { return "\(hudLabel) · \(modeLabel)" }
+        if controller.audioFileMode { return stageText }
         guard let model = controller.hudModelState else { return stageText }
         if model.ready == false { return "\(stageText). Loading model." }
         return model.hadColdStart ? "\(stageText). After a cold start." : stageText

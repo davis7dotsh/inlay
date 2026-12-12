@@ -24,6 +24,9 @@ struct RecordingSpoolManifest: Codable, Equatable {
     var sealedInferenceFrames: Int64?
     var sealedOriginalFrames: Int64?
     var continuationID: UUID?
+    /// Local file delivery can finish before a generation exists. Recovery
+    /// only forwards its receipt, never the exported file or a clipboard write.
+    var audioReceipt: DeliveryReceipt?
 }
 
 /// The durable copy of one take: headerless little-endian float32 PCM
@@ -54,6 +57,8 @@ final class RecordingSpool: @unchecked Sendable {
     private var originalBytes: Int64 = 0
     private var state: State = .recording
     private var originalOmitted = false
+    private let policyLock = NSLock()
+    private var originalAllowed: Bool?
     private static let discardPrefix = ".discarded-"
 
     private init(directory: URL, manifest: RecordingSpoolManifest, maximumSeconds: Int = InlayAPI.maximumRecordingSeconds) {
@@ -68,26 +73,37 @@ final class RecordingSpool: @unchecked Sendable {
     }
 
     static func create(in clientRoot: URL, id: UUID, endpoint: String, isTest: Bool,
-                       maximumSeconds: Int = InlayAPI.maximumRecordingSeconds) throws -> RecordingSpool {
+                       maximumSeconds: Int = InlayAPI.maximumRecordingSeconds) -> RecordingSpool {
+        let directory = root(in: clientRoot).appendingPathComponent(id.uuidString, isDirectory: true)
+        return RecordingSpool(directory: directory, manifest: .init(id: id, createdAt: Date(), isTest: isTest, endpoint: endpoint),
+                              maximumSeconds: maximumSeconds)
+    }
+
+    /// First work on the serial PCM writer. The input device can start while
+    /// these syncs run. A discard must not be followed by a delayed create.
+    func prepare() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .recording else { throw CancellationError() }
         let files = FileManager.default
-        let root = root(in: clientRoot)
+        let root = directory.deletingLastPathComponent()
         try files.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let directory = root.appendingPathComponent(id.uuidString, isDirectory: true)
         try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let spool = RecordingSpool(directory: directory, manifest: .init(id: id, createdAt: Date(), isTest: isTest, endpoint: endpoint),
-                                   maximumSeconds: maximumSeconds)
         do {
-            try spool.write(spool.manifestValue)
+            try write(manifestValue)
             // Sync the new take's entry in recordings/, and recordings/ itself
             // on first use. Syncing the manifest alone cannot persist either.
-            try syncDirectory(root)
-            try syncDirectory(clientRoot)
+            try Self.syncDirectory(root)
+            try Self.syncDirectory(root.deletingLastPathComponent())
         } catch {
             try? files.removeItem(at: directory)
             throw error
         }
-        return spool
     }
+
+    /// Nil until this generation's server settings arrive.
+    var acceptsOriginal: Bool? { policyLock.withLock { originalAllowed } }
+    func configureOriginal(_ enabled: Bool) { policyLock.withLock { originalAllowed = enabled } }
 
     /// Spools left behind by earlier sessions. Their capture is over, so the
     /// byte counts come from the files. Never shorten speech to match a
@@ -211,7 +227,9 @@ final class RecordingSpool: @unchecked Sendable {
         let discarded = parent.appendingPathComponent(Self.discardPrefix + id.uuidString, isDirectory: true)
         try lock.withLock {
             state = .cancelled
-            if rename(directory.path, discarded.path) != 0, errno != ENOENT {
+            if rename(directory.path, discarded.path) != 0 {
+                // A release can win before the writer creates any directory.
+                if errno == ENOENT { return }
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             // If the take was already removed after sealing, make that unlink

@@ -141,6 +141,10 @@ private struct DevicePreferencesForm: View {
                     ForEach(HotkeyActivationMode.allCases) { mode in Text(mode.title).tag(mode) }
                 }
                 .accessibilityIdentifier("preferences.activation")
+                if controller.shortcut == .fn, controller.customTriggerKeyCode == nil, controller.activationMode == .hold {
+                    Toggle("Tap Control to switch between text and audio", isOn: $controller.audioShortcutEnabled)
+                        .accessibilityIdentifier("preferences.audio-shortcut")
+                }
                 if controller.activationMode == .tapToggle {
                     Text("Tap again or press Stop to finish recording.")
                         .font(.caption)

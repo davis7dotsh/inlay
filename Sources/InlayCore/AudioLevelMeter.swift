@@ -16,13 +16,15 @@ public struct AudioLevelMeter: Sendable {
         let target: Double
         if rms.isFinite, rms > 0 {
             let decibels = 20 * log10(rms)
-            target = min(1, max(0, (decibels + 68) / 50)) // -68...-18 dBFS.
+            // Keep quiet room tone near the baseline while preserving soft speech.
+            let normalized = min(1, max(0, (decibels + 63) / 42))
+            target = normalized * normalized
         } else {
             target = 0
         }
 
         let duration = Double(frameCount) / sampleRate
-        let timeConstant = target > smoothedLevel ? 0.020 : 0.130
+        let timeConstant = target > smoothedLevel ? 0.010 : 0.035
         let response = -expm1(-duration / timeConstant)
         smoothedLevel += (target - smoothedLevel) * response
 

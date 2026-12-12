@@ -5,7 +5,11 @@ import Foundation
 /// never forwarded through the dashboard's controller.
 @MainActor
 final class RecordingFeedback: ObservableObject {
-    @Published private(set) var levels = Array(repeating: Float(0), count: 9)
+    // Two overlapping ribbons each span 8.5 samples, separated by 2.8 samples.
+    // Keep one extra sample for interpolation between successive meter updates.
+    private static let silence = Array(repeating: Float(0), count: 14)
+    @Published private(set) var levels = RecordingFeedback.silence
+    private(set) var levelSequence = 0.0
     @Published private(set) var elapsedSeconds = 0
     @Published private(set) var limitNotice: RecordingLimitNotice?
 
@@ -13,7 +17,10 @@ final class RecordingFeedback: ObservableObject {
         let sample = level.isFinite ? min(1, max(0, level)) : 0
         let next = Array(levels.dropFirst()) + [sample]
         // Old peaks still drain through the history; settled silence is free.
-        if next != levels { levels = next }
+        if next != levels {
+            levelSequence += 1
+            levels = next
+        }
     }
 
     func updateElapsed(_ elapsed: TimeInterval, limit: Int) {
@@ -31,8 +38,7 @@ final class RecordingFeedback: ObservableObject {
     }
 
     func clearLevels() {
-        let silence = Array(repeating: Float(0), count: 9)
-        if levels != silence { levels = silence }
+        if levels != Self.silence { levels = Self.silence }
     }
 
     func reset() {

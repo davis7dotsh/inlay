@@ -9,6 +9,8 @@ struct HistoryPage: View {
     @State private var confirmingDeleteAudio = false
     @State private var confirmingDelete = false
     @State private var copiedID: UUID?
+    @State private var audioCopyTask: Task<Void, Never>?
+    @State private var audioCopied = false
     @State private var showingWisprFlowImport = false
 
     private var devices: [DeviceIdentity] {
@@ -83,6 +85,8 @@ struct HistoryPage: View {
         }
         .padding(26)
         .onAppear { controller.refreshHistory() }
+        .onDisappear { cancelAudioCopy() }
+        .onChange(of: selected?.id) { _, _ in cancelAudioCopy() }
         // Summary changes (status, updatedAt) after completion or reprocess refresh the detail too.
         .onChange(of: selected) { _, summary in controller.loadGenerationDetail(summary?.id) }
         .onChange(of: controller.historySourceFilter) { _, _ in
@@ -96,6 +100,7 @@ struct HistoryPage: View {
         .confirmationDialog("Delete this dictation from the server?", isPresented: $confirmingDelete) {
             if let selected {
                 Button("Delete dictation", role: .destructive) {
+                    cancelAudioCopy()
                     controller.errorMessage = nil
                     controller.deleteGeneration(selected.id)
                 }
@@ -107,6 +112,7 @@ struct HistoryPage: View {
         .confirmationDialog("Delete this recording's audio from the server?", isPresented: $confirmingDeleteAudio) {
             if let selected {
                 Button("Delete audio", role: .destructive) {
+                    cancelAudioCopy()
                     controller.errorMessage = nil
                     controller.deleteGenerationAudio(selected.id)
                 }
@@ -170,7 +176,12 @@ struct HistoryPage: View {
                 HStack {
                     Text(selected.createdAt, format: .dateTime.month(.wide).day().hour().minute()).font(.headline)
                     Spacer()
+                    if selected.originalAudio != nil || selected.inferenceAudio != nil ||
+                       selected.importedSource?.artifactNames.contains(.sourceWAV) == true {
+                        copyAudioButton(selected)
+                    }
                     Button {
+                        cancelAudioCopy()
                         NSPasteboard.general.clearContents()
                         if NSPasteboard.general.setString(selected.finalText, forType: .string) { copiedID = selected.id }
                     } label: { Image(systemName: copiedID == selected.id ? "checkmark" : "doc.on.doc") }
@@ -331,6 +342,44 @@ struct HistoryPage: View {
             ContentUnavailableView("Select a dictation", systemImage: "text.alignleft")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func copyAudioButton(_ record: GenerationRecord) -> some View {
+        let downloading = audioCopyTask != nil && !audioCopied
+        return Button {
+            cancelAudioCopy()
+            controller.errorMessage = nil
+            audioCopyTask = Task { @MainActor in
+                defer { if !Task.isCancelled { audioCopyTask = nil; audioCopied = false } }
+                do {
+                    try await controller.copyHistoryAudio(record)
+                    try Task.checkCancellation()
+                    copiedID = nil
+                    audioCopied = true
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    controller.errorMessage = error.localizedDescription
+                }
+            }
+        } label: {
+            Text("Copy audio")
+                .opacity(downloading || audioCopied ? 0 : 1)
+                .overlay {
+                    if downloading { ProgressView().controlSize(.mini) }
+                    if audioCopied { Image(systemName: "checkmark") }
+                }
+        }
+        .disabled(downloading || controller.serverHealth == nil)
+        .help("Copy audio as a WAV file")
+        .accessibilityLabel(downloading ? "Downloading audio" : audioCopied ? "Audio copied" : "Copy audio")
+        .accessibilityIdentifier("history.copy-audio")
+    }
+
+    private func cancelAudioCopy() {
+        audioCopyTask?.cancel()
+        audioCopyTask = nil
+        audioCopied = false
     }
 
     private func accessibilityText(_ generation: GenerationSummary) -> String {
