@@ -247,7 +247,7 @@ struct DictationHUD: View {
         }
         .frame(width: expanded ? expandedWidth : Self.height, height: confirmsCopy ? 32 : Self.height)
         .clipped()
-        .modifier(InlayFloatingSurface(cornerRadius: Self.height / 2))
+        .modifier(InlayFloatingSurface())
         .animation(confirmsCopy && !reduceMotion ? .spring(duration: Self.morphDuration, bounce: 0.08) : nil,
                    value: confirmsCopy)
         .overlay(alignment: .topTrailing) {

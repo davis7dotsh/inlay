@@ -242,37 +242,62 @@ struct SettingsIcon: View {
     }
 }
 
-/// Glass belongs to floating controls, not the transcript or settings content.
+/// Keep the live waveform and controls out of the glass compositor.
 struct InlayFloatingSurface: ViewModifier {
-    var cornerRadius: CGFloat = 24
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
+    private let shape = Capsule()
+    private var dark: Bool { colorScheme == .dark }
+
     @ViewBuilder
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if reduceTransparency || contrast == .increased {
             content
                 .background(InlayPalette.surface, in: shape)
                 .overlay { shape.strokeBorder(InlayPalette.ink.opacity(0.35), lineWidth: 1) }
-        } else if #available(macOS 26.0, *) {
-            // Keep live content outside the compositor's glass layer. Tinted
-            // glass on the entire HUD can drop foreground drawing in dark mode.
-            content.background {
-                shape.fill(InlayPalette.glassTint.opacity(colorScheme == .dark ? 0.5 : 0.12))
-                    .glassEffect(.regular, in: shape)
-                    .overlay { shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.5) }
-            }
         } else {
-            content
-                .background(.regularMaterial, in: shape)
-                .background {
-                    if colorScheme == .dark { shape.fill(InlayPalette.glassTint.opacity(0.55)) }
-                }
-                .overlay { shape.strokeBorder(InlayPalette.line, lineWidth: 0.5) }
-                .shadow(color: .black.opacity(0.15), radius: 14, y: 5)
+            content.background {
+                glass
+                    .overlay { shape.fill(reflection) }
+                    .overlay { shape.strokeBorder(rim, lineWidth: 1) }
+                    .overlay { shape.stroke(.black.opacity(0.18), lineWidth: 0.5) }
+                    .allowsHitTesting(false)
+            }
         }
+    }
+
+    @ViewBuilder private var glass: some View {
+        if #available(macOS 26.0, *) {
+            Color.clear.glassEffect(.clear, in: shape)
+                // Preserve contrast over a desktop of either brightness.
+                .overlay {
+                    shape.fill(dark ? .black.opacity(0.52) : .white.opacity(0.62))
+                        .shadow(color: .black.opacity(0.24), radius: 5, y: 3)
+                }
+        } else {
+            shape.fill(.thinMaterial)
+                .shadow(color: .black.opacity(0.15), radius: 5, y: 3)
+        }
+    }
+
+    // A broad reflection from the upper left and a smaller return at the
+    // opposite edge leave the center clear for the moving ribbon.
+    private var reflection: LinearGradient {
+        LinearGradient(stops: [
+            .init(color: .white.opacity(dark ? 0.42 : 0.90), location: 0),
+            .init(color: .clear, location: 0.4),
+            .init(color: .white.opacity(dark ? 0.13 : 0.25), location: 0.8),
+            .init(color: .clear, location: 1)
+        ], startPoint: UnitPoint(x: 0.36, y: -0.84), endPoint: UnitPoint(x: 0.64, y: 1.84))
+    }
+
+    private var rim: LinearGradient {
+        LinearGradient(colors: [
+            .white.opacity(dark ? 0.78 : 0.96), .white.opacity(0.18),
+            .white.opacity(0.08), .white.opacity(dark ? 0.62 : 0.90)
+        ], startPoint: .top, endPoint: .bottom)
     }
 }
 
