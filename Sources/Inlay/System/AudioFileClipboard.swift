@@ -1,13 +1,32 @@
 import AppKit
 
+enum AudioClipboardFormat {
+    case file, path
+
+    var confirmation: String { self == .file ? "Audio copied" : "Path copied" }
+
+    // A conservative attachment budget, independent of the microphone's
+    // sample rate, channel count, and whether export fell back to speech.
+    static func automatic(for url: URL) throws -> Self {
+        guard let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+            throw ClipboardCopyError.fileUnavailable
+        }
+        return bytes > 25 * 1_024 * 1_024 ? .path : .file
+    }
+}
+
 @MainActor
 enum AudioFileClipboard {
     /// The caller supplies the revision at press (or History click) and a
     /// one-shot authorization that commits the delivery decision.
-    static func copy(_ url: URL, since baseline: Int, allowed: () -> Bool) async -> Result<Void, ClipboardCopyError> {
+    static func copy(_ url: URL, as format: AudioClipboardFormat, since baseline: Int,
+                     allowed: () -> Bool) async -> Result<Void, ClipboardCopyError> {
         let pasteboard = NSPasteboard.general
         let item = NSPasteboardItem()
-        guard url.isFileURL, item.setString(url.absoluteString, forType: .fileURL),
+        // Never advertise a file URL alongside text. Attachment-aware apps
+        // otherwise try to upload the WAV even when the user chose its path.
+        guard url.isFileURL,
+              item.setString(format == .path ? url.path : url.absoluteString, forType: format == .path ? .string : .fileURL),
               item.setData(Data(), forType: AudioFileExport.marker(for: url)) else {
             return .failure(.fileUnavailable)
         }

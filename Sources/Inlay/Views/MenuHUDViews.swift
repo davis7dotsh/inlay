@@ -399,7 +399,7 @@ struct DictationHUD: View {
                 .font(.caption.weight(.medium))
                 .buttonStyle(.plain)
                 .lineLimit(1)
-                .accessibilityHint(controller.undoCopiesAudio ? "Copy the captured audio file without restarting the microphone." :
+                .accessibilityHint(controller.undoCopiesAudio ? "Copy the recording or its path without restarting the microphone." :
                                     "Finish the captured portion at the original cursor if it can still be verified. Does not restart the microphone.")
                 .accessibilityIdentifier("hud.undo-cancel")
             Spacer(minLength: 0)
