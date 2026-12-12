@@ -693,7 +693,6 @@ enum ClipboardCopyError: LocalizedError, Equatable {
     case changed
     case unavailable
     case fileUnavailable
-    case snapshotUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -702,7 +701,6 @@ enum ClipboardCopyError: LocalizedError, Equatable {
         case .changed: "You copied something newer. Your clipboard was left unchanged."
         case .unavailable: "The clipboard could not accept the transcript."
         case .fileUnavailable: "The audio file could not be copied to the clipboard."
-        case .snapshotUnavailable: "Inlay couldn't preserve the clipboard. Nothing was copied."
         }
     }
 }
