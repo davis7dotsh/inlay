@@ -33,7 +33,12 @@ Use your own model paths if they are already installed. The script builds the se
 
 **Copy a recording on Mac.** With **Fn/Globe** set to **Hold to talk**, tap Control while speaking to switch the whole take to an audio file. Tap again to return to text. You can also hold Control before pressing Globe to start in audio mode. Control-click and other Control shortcuts during a take leave the mode alone. Turn this shortcut off under **This Mac**.
 
-Release Globe and wait for **Audio copied**, then paste into an app that accepts files, such as Codex. Inlay copies an uncompressed WAV from the original mic track when available, otherwise the complete 16 kHz speech track. Transcription continues in History without inserting text. Use **Copy audio** in History to copy any retained recording again. Each copy uses a separate temporary file on this Mac. Inlay cleans up copies older than a day, excluding the one still on the clipboard.
+Release Globe and paste when the recorder confirms the copy. Inlay exports an uncompressed WAV from the original mic track when available, otherwise the complete 16 kHz speech track. Transcription continues in History without inserting text.
+
+- **Audio copied** means the WAV is ready to paste as an attachment.
+- **Path copied** means the WAV exceeded Inlay’s 25 MiB attachment budget. Paste the absolute path as plain text and ask an agent with access to this Mac to read the recording. This avoids uploading a large attachment.
+
+In **History**, choose **Copy audio** to force a file attachment at any size or **Copy path** for plain text. Each copy uses a separate temporary WAV on this Mac. Inlay cleans up copies older than a day, excluding the one still on the clipboard. For a fresh path, copy again from History while the recording is retained.
 
 ## Long dictations and recovery
 

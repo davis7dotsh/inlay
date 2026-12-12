@@ -41,9 +41,9 @@ Cancelling usable capture seals the audio and continues inference without insert
 
 During a Globe hold, a standalone Control tap switches the output of the entire take. The mode freezes at release. An unused Control still held when Globe comes up counts once. If Control was already down at the start, the take begins in audio mode and releasing Control does not toggle again.
 
-After the writer drains, the Mac exports a WAV directly from the finished spool while upload continues. It prefers a complete, permitted original track and falls back to the full speech track. It publishes a local file URL after any temporary text paste settles, provided a newer take, copy request or clipboard change has not superseded it. Audio delivery never inserts a transcript, including on failure. The delivery receipt follows the spool through recovery. Recovery never repeats the copy.
+After the writer drains, the Mac exports a WAV directly from the finished spool while upload continues. It prefers a complete, permitted original track and falls back to the full speech track. For WAVs over 25 MiB it publishes only the absolute path as text so the receiving app can read the file locally. Smaller WAVs and those exactly at the limit use a file URL. Both wait for temporary text pastes to settle and yield to a newer take, copy request or clipboard change. Audio delivery never inserts a transcript, including on failure. The delivery receipt follows the spool through recovery. Recovery never repeats the copy.
 
-History can also copy a retained original, speech WAV or imported recording without changing its delivery receipt. Each export lives in a private temporary directory independent of server retention. Launch and subsequent copies clean up exports older than 24 hours, skipping the current pasteboard item.
+History offers **Copy audio** (file URL) and **Copy path** (plain text) at any size for a retained original, speech WAV or imported recording. Neither changes the delivery receipt. Each export lives in a private temporary directory independent of server retention. Launch and subsequent copies clean up exports older than 24 hours, skipping the current pasteboard item.
 
 ## Text delivery
 

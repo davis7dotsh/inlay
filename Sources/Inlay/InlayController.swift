@@ -662,19 +662,19 @@ final class InlayController: ObservableObject {
         }
     }
 
-    func copyHistoryAudio(_ record: GenerationRecord) async throws {
+    func copyHistoryAudio(_ record: GenerationRecord, as format: AudioClipboardFormat) async throws {
         let request = UUID()
         latestAudioRequest = request
         let revision = connectionRevision
         let baseline = NSPasteboard.general.changeCount
         let url = try await client().downloadAudioForCopy(record)
-        try await publishAudio(url, since: baseline) {
+        try await publishAudio(url, as: format, since: baseline) {
             self.latestAudioRequest == request && self.connectionRevision == revision
         }
     }
 
-    private func publishAudio(_ url: URL, since baseline: Int, allowed: () -> Bool) async throws {
-        let result = await AudioFileClipboard.copy(url, since: baseline) {
+    private func publishAudio(_ url: URL, as format: AudioClipboardFormat, since baseline: Int, allowed: () -> Bool) async throws {
+        let result = await AudioFileClipboard.copy(url, as: format, since: baseline) {
             !self.isShuttingDown && !Task.isCancelled && allowed()
         }
         try result.get()
@@ -1694,7 +1694,8 @@ final class InlayController: ObservableObject {
                     }
                 } else if sessionID == current, let receipt = pending.audioReceipt, !saved {
                     // Export and server processing are independent outcomes.
-                    let message = receipt.status == "copied" ? "Audio copied. Transcription failed." : "Transcription failed."
+                    let prefix = receipt.status == "copied" ? "\(receipt.message ?? "Audio copied"). " : ""
+                    let message = prefix + "Transcription failed."
                     errorMessage = "\(message) \(failure)"
                     audioCopyFeedback = AudioCopyFeedback(message: message, succeeded: false)
                     attentionPresented = true
@@ -1746,14 +1747,15 @@ final class InlayController: ObservableObject {
         if gate.state == .deliver {
             do {
                 let file = try await AudioFileExport.export(pending.spool)
+                let format = try AudioClipboardFormat.automatic(for: file)
                 repeat {
                     await gate.waitForDecision()
                     guard gate.state == .deliver else { break }
                     do {
-                        try await publishAudio(file, since: baseline) {
+                        try await publishAudio(file, as: format, since: baseline) {
                             self.latestAudioRequest == pending.session && gate.beginDelivery()
                         }
-                        receipt = DeliveryReceipt(status: "copied", message: "Audio copied")
+                        receipt = DeliveryReceipt(status: "copied", message: format.confirmation)
                     } catch ClipboardCopyError.cancelled where gate.state == .undoPending {
                         continue
                     }
@@ -1772,7 +1774,7 @@ final class InlayController: ObservableObject {
         guard sessionID == pending.session, !isShuttingDown, !Task.isCancelled else { return receipt }
         let copied = receipt.status == "copied"
         let failed = receipt.status == "failed"
-        let short = copied ? "Audio copied" : failed ? "Audio not copied" : "Kept in History"
+        let short = copied ? (receipt.message ?? "Audio copied") : failed ? "Audio not copied" : "Kept in History"
         lastDelivery = receipt.message ?? short
         lastDeliveryStatus = copied ? .copied : failed ? .failed : .kept
         audioCopyFeedback = AudioCopyFeedback(message: short, succeeded: !failed)
