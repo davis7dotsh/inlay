@@ -32,31 +32,24 @@ enum AudioFileClipboard {
         }
 
         // An editor can still be consuming staged text after dispatch. Let
-        // that transaction restore its snapshot before capturing our own.
+        // that transaction restore its snapshot before replacing the clipboard.
         while TextDeliveryTransaction.hasTemporaryPaste {
             do { try await Task.sleep(for: .milliseconds(20)) }
             catch { return .failure(.cancelled) }
         }
-        guard !Task.isCancelled else { return .failure(.cancelled) }
         let current = pasteboard.changeCount
         guard OwnedPasteboardRevisions.onlyOwnedChanges(on: pasteboard, since: baseline, through: current) else {
             return .failure(.changed)
         }
-        guard case .success(let snapshot) = ClipboardSnapshot.capture(pasteboard) else {
-            return .failure(pasteboard.changeCount == current ? .snapshotUnavailable : .changed)
-        }
-        guard snapshot.changeCount == current else { return .failure(.changed) }
         guard !Task.isCancelled, allowed() else { return .failure(.cancelled) }
-        guard pasteboard.changeCount == snapshot.changeCount else { return .failure(.changed) }
+        guard pasteboard.changeCount == current else { return .failure(.changed) }
 
-        // Deliberately leave this revision out of OwnedPasteboardRevisions.
-        // Existing automatic text backups must yield to the user's file.
+        // This is an intentional copy, like Copy transcript. Reading the old
+        // contents can fail for private or oversized items even when writing
+        // is allowed. Leave this revision unowned so older text backups yield.
         let revision = pasteboard.prepareForNewContents(with: .currentHostOnly)
         guard pasteboard.changeCount == revision else { return .failure(.changed) }
-        guard pasteboard.writeObjects([item]) else {
-            snapshot.restore(on: pasteboard, onlyIfUnchangedSince: revision)
-            return .failure(.fileUnavailable)
-        }
+        guard pasteboard.writeObjects([item]) else { return .failure(.fileUnavailable) }
         guard pasteboard.changeCount == revision else { return .failure(.changed) }
         return .success(())
     }

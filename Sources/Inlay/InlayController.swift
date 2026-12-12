@@ -1743,6 +1743,7 @@ final class InlayController: ObservableObject {
     private func deliverAudio(_ pending: PendingDictation, since baseline: Int) async -> DeliveryReceipt {
         let gate = pending.gate
         var receipt = DeliveryReceipt(status: "cancelled", message: "Saved to history. Audio not copied.")
+        var short = "Kept in History"
         await gate.waitForDecision()
         if gate.state == .deliver {
             do {
@@ -1756,6 +1757,7 @@ final class InlayController: ObservableObject {
                             self.latestAudioRequest == pending.session && gate.beginDelivery()
                         }
                         receipt = DeliveryReceipt(status: "copied", message: format.confirmation)
+                        short = format.confirmation
                     } catch ClipboardCopyError.cancelled where gate.state == .undoPending {
                         continue
                     }
@@ -1764,7 +1766,14 @@ final class InlayController: ObservableObject {
             } catch {
                 await gate.waitForDecision()
                 if gate.state != .historyOnly {
-                    let reason = (error as? ClipboardCopyError)?.localizedDescription ?? "Could not prepare the audio file."
+                    let copyError = error as? ClipboardCopyError
+                    short = switch copyError {
+                    case .changed: "Clipboard changed"
+                    case .cancelled: "Copy cancelled"
+                    case nil: "Audio export failed"
+                    default: "Audio copy failed"
+                    }
+                    let reason = copyError?.localizedDescription ?? "Could not prepare the audio file."
                     receipt = DeliveryReceipt(status: "failed", message: reason)
                 }
             }
@@ -1774,7 +1783,6 @@ final class InlayController: ObservableObject {
         guard sessionID == pending.session, !isShuttingDown, !Task.isCancelled else { return receipt }
         let copied = receipt.status == "copied"
         let failed = receipt.status == "failed"
-        let short = copied ? (receipt.message ?? "Audio copied") : failed ? "Audio not copied" : "Kept in History"
         lastDelivery = receipt.message ?? short
         lastDeliveryStatus = copied ? .copied : failed ? .failed : .kept
         audioCopyFeedback = AudioCopyFeedback(message: short, succeeded: !failed)
