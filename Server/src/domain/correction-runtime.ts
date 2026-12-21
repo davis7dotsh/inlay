@@ -4,12 +4,19 @@ import { ServiceError } from "../errors.ts";
 interface Evaluation {
   rejectionReason?: string;
   verifiedRepairs: VerifiedTextRepair[];
+  /** The cleanup with only its safe edits kept. */
+  text: string;
+  droppedEdits: number;
 }
 const validEvaluation = (value: unknown): value is Evaluation =>
   typeof value === "object" &&
   value !== null &&
   "verifiedRepairs" in value &&
   Array.isArray(value.verifiedRepairs) &&
+  "text" in value &&
+  typeof value.text === "string" &&
+  "droppedEdits" in value &&
+  typeof value.droppedEdits === "number" &&
   (!("rejectionReason" in value) ||
     value.rejectionReason === undefined ||
     typeof value.rejectionReason === "string");

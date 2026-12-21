@@ -61,7 +61,7 @@ import { cleanTranscript, removeEnglishHesitations } from "./domain/cleaner.ts";
 import { composeDictation } from "./domain/composition.ts";
 import { formatSpokenList } from "./domain/lists.ts";
 import { evaluateCorrectionInWorker } from "./domain/correction-runtime.ts";
-import { modelHints, processingRecord } from "./domain/correction.ts";
+import { modelHints, processingRecord, worthProofreading } from "./domain/correction.ts";
 
 const MAX_ACTIVE_GENERATIONS = 12;
 const WAV_HEADER_BYTES = 44;
@@ -122,7 +122,12 @@ type ProofreadPart = Pick<
   | "engineVersion"
   | "modelSHA256"
   | "reason"
-> & { offset: number; text: string };
+> & { offset: number; text: string; droppedEdits?: number };
+// How many of the model's suggestions edit review reverted, for History.
+const keptWording = (count: number) =>
+  count
+    ? `Kept your wording for ${count} suggested ${count === 1 ? "change" : "changes"}.`
+    : undefined;
 
 /** Exact slices of `text` (they concatenate back to it), each within the part budget. */
 function proofreadingParts(text: string): { offset: number; text: string }[] {
@@ -1813,10 +1818,12 @@ export class GenerationService {
     if (!settings.textCorrectionEnabled) return make("disabled");
     if (!text) return make("skipped", { reason: "No text to correct." });
     const parts = proofreadingParts(text);
+    // Clean text gives the model nothing to do that review would keep.
+    if (parts.every((part) => !worthProofreading(part.text, terms))) return make("skipped");
     const results: ProofreadPart[] = [];
     for (const part of parts) {
       const core = part.text.trim();
-      if (!core) {
+      if (!core || !worthProofreading(core, terms)) {
         results.push({ ...part, status: "unchanged", outputText: part.text });
         continue;
       }
@@ -1834,9 +1841,10 @@ export class GenerationService {
     }
     if (results.length === 1) {
       const [only] = results;
-      const { offset, text: _original, ...extra } = only!;
+      const { offset, text: _original, droppedEdits, ...extra } = only!;
       return make(extra.status, {
         ...extra,
+        reason: extra.reason ?? keptWording(droppedEdits ?? 0),
         verifiedRepairs: extra.verifiedRepairs?.map((repair) => shiftRepair(repair, offset)),
       });
     }
@@ -1853,6 +1861,12 @@ export class GenerationService {
     );
     const outputText = results.map((result) => result.outputText).join("");
     const first = results.find((result) => result.engineVersion !== undefined);
+    const reasons = [
+      kept.length
+        ? `Proofread in ${results.length} parts; ${kept.length} kept the original wording (${kept[0]!.reason ?? "rejected"}).`
+        : undefined,
+      keptWording(results.reduce((total, result) => total + (result.droppedEdits ?? 0), 0)),
+    ].filter((reason) => reason !== undefined);
     return make(status, {
       outputText: status === "applied" ? outputText : text,
       proposedText: results.map((result) => result.proposedText ?? result.text).join(""),
@@ -1865,9 +1879,7 @@ export class GenerationService {
       ),
       engineVersion: first?.engineVersion,
       modelSHA256: first?.modelSHA256,
-      reason: kept.length
-        ? `Proofread in ${results.length} parts; ${kept.length} kept the original wording (${kept[0]!.reason ?? "rejected"}).`
-        : undefined,
+      reason: reasons.length ? reasons.join(" ") : undefined,
     });
   }
   /** One bounded Qwen request; never throws except on cancellation. */
@@ -1888,18 +1900,25 @@ export class GenerationService {
       );
       signal.throwIfAborted();
       const candidate = applyDictionary(settings.dictionary, proof.text.trim(), 24 * 1024);
-      const evaluation = await evaluateCorrectionInWorker(text, candidate, terms, signal);
+      // Review keeps the model's safe edits and reverts the rest, so one bad
+      // word change no longer discards the whole cleanup.
+      const review = await evaluateCorrectionInWorker(text, candidate, terms, signal);
       signal.throwIfAborted();
       const extra = {
         proposedText: candidate,
-        verifiedRepairs: evaluation.verifiedRepairs,
+        verifiedRepairs: review.verifiedRepairs,
         processingSeconds: proof.processingSeconds,
         engineVersion: proof.engineVersion,
         modelSHA256: proof.modelSHA256,
       };
-      return evaluation.rejectionReason
-        ? { ...extra, status: "rejected", outputText: text, reason: evaluation.rejectionReason }
-        : { ...extra, status: candidate === text ? "unchanged" : "applied", outputText: candidate };
+      if (review.rejectionReason)
+        return { ...extra, status: "rejected", outputText: text, reason: review.rejectionReason };
+      return {
+        ...extra,
+        status: review.text === text ? "unchanged" : "applied",
+        outputText: review.text,
+        droppedEdits: review.droppedEdits,
+      };
     } catch (error) {
       signal.throwIfAborted();
       return {
