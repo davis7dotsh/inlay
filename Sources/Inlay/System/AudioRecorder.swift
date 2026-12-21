@@ -9,6 +9,9 @@ struct CapturedAudio: Sendable {
     let duration: TimeInterval
     /// Absolute sample peak, in the range 0...1 for normal microphone audio.
     let peak: Float
+    /// Every admitted sample on every input channel was exactly zero: the
+    /// microphone delivered nothing. A silent mix of live channels is not this.
+    let isDigitalSilence: Bool
 
     /// Removes temporary capture directories written by earlier builds.
     static func cleanupOrphans(in temporaryDirectory: URL = InlayTemporaryDirectory.url) {
@@ -43,7 +46,7 @@ enum AudioRecordingError: LocalizedError {
         case .microphoneUnavailable: "The selected microphone is unavailable. Choose another input in Inlay."
         case .microphoneSelectionFailed(let status): "This microphone could not be opened (audio error \(status)). Choose another input in Inlay."
         case .conversionUnavailable: "This microphone's audio format could not be converted. Try another input device."
-        case .noAudio: "The microphone did not provide any audio."
+        case .noAudio: "The microphone didn't deliver any audio. Try again."
         case .cancelled: "The recording was cancelled."
         case .processing(let message): "Could not save microphone audio: \(message)"
         }
@@ -60,6 +63,8 @@ final class AudioRecorder {
     private let microphoneAuthorized: () -> Bool
     private let sleepNotifications: NotificationCenter
     private var request: AudioCaptureRequest?
+    /// A released take that is still admitting its last word.
+    private var tailing: AudioCaptureRequest?
     private var sleepObserver: NSObjectProtocol?
 
     init(worker: AudioCaptureWorker? = nil,
@@ -121,7 +126,8 @@ final class AudioRecorder {
         }
     }
 
-    /// Call directly on key release, before scheduling the async stop task.
+    /// Call directly when a take ends without a release tail (cancel, duration
+    /// limit, interruption, too short), before scheduling the async stop task.
     /// No tap arriving after this gate closes may admit additional PCM.
     func stopAcceptingAudio() {
         request?.release()
@@ -144,6 +150,36 @@ final class AudioRecorder {
         removeSleepObserver()
         onLevel?(0)
         return Task { try await worker.stop(request: current) }
+    }
+
+    /// An ordinary key release. The microphone keeps admitting audio until the
+    /// writer's ReleaseTail hears the take end, bounded here in wall-clock time
+    /// in case the device stops delivering. `admissionClosed` runs once no
+    /// further PCM can join the take; teardown then matches stopCapture().
+    func stopCaptureAfterReleaseTail(admissionClosed: @escaping @MainActor () -> Void) -> Task<CapturedAudio, Error> {
+        guard let current = request else {
+            admissionClosed()
+            return Task { throw AudioRecordingError.notRecording }
+        }
+        let deadline = ContinuousClock.now + .seconds(ReleaseTail.Policy().maximumSeconds)
+        current.beginReleaseTail()
+        request = nil
+        tailing = current
+        removeSleepObserver()
+        onLevel?(0)
+        return Task {
+            await current.admissionClosed(by: deadline)
+            if tailing === current { tailing = nil }
+            admissionClosed()
+            return try await worker.stop(request: current)
+        }
+    }
+
+    /// A new key press, sleep, or quit: the released take stops listening now,
+    /// so nothing spoken afterwards can join it.
+    func endReleaseTail() {
+        tailing?.release()
+        tailing = nil
     }
 
     func cancel() {
@@ -205,7 +241,8 @@ private final class QueuedAudioHardware: AudioCaptureHardware, @unchecked Sendab
         let id = request.id
         let writer = try RecordingWriter(
             inputFormat: format, spool: request.spool, preserveOriginalAudio: preserveOriginalAudio, onLevel: onLevel,
-            onError: { [weak self] message in self?.enqueueInterruption(id: id, message: message) }
+            onError: { [weak self] message in self?.enqueueInterruption(id: id, message: message) },
+            onReleaseTailEnded: { request.release() }
         )
         self.writer = writer
         deviceObservers = [
@@ -222,7 +259,7 @@ private final class QueuedAudioHardware: AudioCaptureHardware, @unchecked Sendab
                 self?.enqueueRouteCheck(id: id)
             },
         ].compactMap { $0 }
-        try inputUnit.start(request: request, onAudio: { buffer in writer.append(buffer) }, onError: { [weak self] status in
+        try inputUnit.start(request: request, onAudio: { buffer in writer.append(buffer, afterRelease: request.isTailing) }, onError: { [weak self] status in
             self?.enqueueInterruption(id: id, message: InputAudioUnitError.driver("read input", status).localizedDescription)
         })
         guard AudioInputHardware.isAvailable(selectedDevice) else { throw AudioRecordingError.microphoneUnavailable }
@@ -313,6 +350,7 @@ final class RecordingWriter: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let onLevel: (Float) -> Void
     private let onError: (String) -> Void
+    private let onReleaseTailEnded: () -> Void
     private var file: FileHandle?
     private var originalFile: FileHandle?
     // Retain at most one second of already-owned buffers in memory while
@@ -325,10 +363,15 @@ final class RecordingWriter: @unchecked Sendable {
     private var inputFrames: AVAudioFramePosition = 0
     private var unsyncedFrames: AVAudioFramePosition = 0
     private var peak: Float = 0
+    private var inputSilent = true
     private var meter = AudioLevelMeter()
     private var meterSumSquares = 0.0
     private var meterFrames = 0
     private let meterWindowFrames = 400 // 25 ms at the 16 kHz inference rate.
+    private var releaseTail = ReleaseTail(sampleRate: 16_000)
+    private var tailWindowSumSquares = 0.0
+    private var tailWindowFrames = 0
+    private let tailWindowLength = 320 // 20 ms at the 16 kHz inference rate.
     /// Checkpoint every ten seconds of processed audio, off the input thread.
     private let syncFrames: AVAudioFramePosition = 160_000
     private var maximumFrames: AVAudioFramePosition { AVAudioFramePosition(16_000 * spool.maximumSeconds) }
@@ -337,7 +380,8 @@ final class RecordingWriter: @unchecked Sendable {
     }
 
     init(inputFormat: AVAudioFormat, spool: RecordingSpool, preserveOriginalAudio: Bool = false,
-         onLevel: @escaping (Float) -> Void, onError: @escaping (String) -> Void) throws {
+         onLevel: @escaping (Float) -> Void, onError: @escaping (String) -> Void,
+         onReleaseTailEnded: @escaping () -> Void = {}) throws {
         let conversionInput: AVAudioFormat
         if inputFormat.channelCount > 2 {
             guard inputFormat.commonFormat == .pcmFormatFloat32, !inputFormat.isInterleaved,
@@ -359,6 +403,7 @@ final class RecordingWriter: @unchecked Sendable {
         self.converter = converter
         self.onLevel = onLevel
         self.onError = onError
+        self.onReleaseTailEnded = onReleaseTailEnded
         converter.downmix = true
         converter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
 
@@ -386,7 +431,8 @@ final class RecordingWriter: @unchecked Sendable {
         return try FileHandle(forWritingTo: url)
     }
 
-    func append(_ source: AVAudioPCMBuffer) {
+    /// `afterRelease` marks audio admitted once the key is up: the take's tail.
+    func append(_ source: AVAudioPCMBuffer, afterRelease: Bool = false) {
         // The input unit reuses its buffers. Copy only PCM memory here; never run
         // conversion, metering, UI work, or disk I/O on the real-time callback.
         let length = Int(source.frameLength) * Int(source.format.channelCount) * MemoryLayout<Float>.size
@@ -412,7 +458,7 @@ final class RecordingWriter: @unchecked Sendable {
         }
         queuedBytes += length
         queue.async { [self] in
-            process(copy)
+            process(copy, afterRelease: afterRelease)
             admissionLock.withLock { queuedBytes -= length }
         }
     }
@@ -427,11 +473,21 @@ final class RecordingWriter: @unchecked Sendable {
             }
             accepting = false
             queue.async { [self] in
+                if releaseTail.state != .held {
+                    let ending = switch releaseTail.state {
+                    case .ended(.quiet): "quiet"
+                    case .ended(.limit): "limit"
+                    default: "closed"
+                    }
+                    Logger(subsystem: "dev.davis.inlay", category: "audio-capture")
+                        .notice("Release tail: \(Int((self.releaseTail.tailSeconds * 1_000).rounded())) ms, \(ending, privacy: .public)")
+                }
                 let result = Result {
                     if let failure { throw failure }
                     try flushConverter()
                     guard frames > 0 else { throw AudioRecordingError.noAudio }
-                    return CapturedAudio(duration: Double(frames) / format.sampleRate, peak: peak)
+                    return CapturedAudio(duration: Double(frames) / format.sampleRate, peak: peak,
+                                         isDigitalSilence: peak == 0 && inputSilent)
                 }
                 // Quit waits on this continuation. Do not resume until the
                 // final checkpoint and close have actually finished.
@@ -455,8 +511,19 @@ final class RecordingWriter: @unchecked Sendable {
         admissionLock.unlock()
     }
 
-    private func process(_ input: AVAudioPCMBuffer) {
+    private func process(_ input: AVAudioPCMBuffer, afterRelease: Bool) {
         guard failure == nil else { return }
+        // Buffers queued behind the tail's end are not part of the take.
+        if case .ended = releaseTail.state { return }
+        if afterRelease, releaseTail.state == .held {
+            // Close the window in progress so tail windows start at the release.
+            if tailWindowFrames >= tailWindowLength / 2 {
+                releaseTail.update(rms: sqrt(tailWindowSumSquares / Double(tailWindowFrames)), frameCount: tailWindowFrames)
+            }
+            tailWindowSumSquares = 0
+            tailWindowFrames = 0
+            releaseTail.release()
+        }
         guard input.format == inputFormat else {
             fail(AudioRecordingError.microphoneUnavailable)
             return
@@ -467,6 +534,7 @@ final class RecordingWriter: @unchecked Sendable {
         guard remainingInputFrames > 0 else { return }
         input.frameLength = AVAudioFrameCount(min(AVAudioFramePosition(input.frameLength), remainingInputFrames))
         inputFrames += AVAudioFramePosition(input.frameLength)
+        if inputSilent { inputSilent = Self.isDigitalSilence(input) }
         let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * format.sampleRate / input.format.sampleRate)) + 256
         guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
             fail(AudioRecordingError.conversionUnavailable)
@@ -510,6 +578,7 @@ final class RecordingWriter: @unchecked Sendable {
         }
         do {
             try write(output)
+            if case .ended = releaseTail.state { onReleaseTailEnded() }
             // The original is optional. A format/size/storage problem with
             // it must not interrupt transcription or shrink saved speech.
             do {
@@ -522,6 +591,19 @@ final class RecordingWriter: @unchecked Sendable {
                 unsyncedFrames = 0
             }
         } catch { fail(error) }
+    }
+
+    /// Checked per channel before any mixing: opposite-phase channels cancel
+    /// to an exactly silent mix while the original still holds real audio. A
+    /// buffer that cannot be inspected is never called silent.
+    private static func isDigitalSilence(_ buffer: AVAudioPCMBuffer) -> Bool {
+        guard let channels = buffer.floatChannelData else { return false }
+        let channelCount = Int(buffer.format.channelCount)
+        let interleaved = buffer.format.isInterleaved
+        let samples = Int(buffer.frameLength) * (interleaved ? channelCount : 1)
+        return (0..<(interleaved ? 1 : channelCount)).allSatisfy { channel in
+            UnsafeBufferPointer(start: channels[channel], count: samples).allSatisfy { $0 == 0 }
+        }
     }
 
     private func flushConverter() throws {
@@ -579,6 +661,13 @@ final class RecordingWriter: @unchecked Sendable {
                 onLevel(meter.update(rms: rms, frameCount: meterFrames, sampleRate: format.sampleRate))
                 meterSumSquares = 0
                 meterFrames = 0
+            }
+            tailWindowSumSquares += measured * measured
+            tailWindowFrames += 1
+            if tailWindowFrames == tailWindowLength {
+                releaseTail.update(rms: sqrt(tailWindowSumSquares / Double(tailWindowFrames)), frameCount: tailWindowFrames)
+                tailWindowSumSquares = 0
+                tailWindowFrames = 0
             }
         }
         frames += AVAudioFramePosition(buffer.frameLength)
