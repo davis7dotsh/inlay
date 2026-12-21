@@ -5,13 +5,17 @@ import Foundation
 /// same audio always produces the same decision.
 public struct ReleaseTail: Sendable {
     public struct Policy: Sendable, Equatable {
-        /// Captured after release even when the take already ended quietly.
+        /// Captured after every release. A take that ended quietly stops here.
         public var minimumSeconds = 0.040
-        /// Trailing quiet required before a take that is still in speech ends.
+        /// Quiet this long before release means the take had already ended;
+        /// a take still in speech keeps going until it hears this much.
         public var quietSeconds = 0.060
         public var maximumSeconds = 0.600
         /// Speech is at least this far above the take's own noise floor.
         public var speechDecibels = 12.0
+        /// A lower estimate is a muted or ramping input, not room tone. With
+        /// `speechDecibels` this matches the level meter's silent baseline.
+        public var lowestFloorDecibels = -75.0
         /// Recent windows that estimate the floor: about ten seconds at 20 ms.
         public var historyWindows = 512
 
@@ -46,6 +50,9 @@ public struct ReleaseTail: Sendable {
     /// Nil when the take has no measurable floor, such as digital silence.
     private var speechThreshold: Double?
     private var trailingQuietFrames = 0
+    /// Fixed at release. Sound after a quiet ending, such as the key itself
+    /// coming up, does not reopen the take.
+    private var endedQuietly = false
 
     public init(sampleRate: Double, policy: Policy = Policy()) {
         let rate = sampleRate.isFinite && sampleRate > 0 ? sampleRate : 16_000
@@ -92,8 +99,10 @@ public struct ReleaseTail: Sendable {
         // low percentile tolerates a few startup or dropout windows that a
         // running minimum would adopt as the floor.
         let levels = recent.map(\.decibels).filter(\.isFinite).sorted()
-        speechThreshold = levels.isEmpty ? nil : levels[levels.count / 10] + policy.speechDecibels
+        speechThreshold = levels.isEmpty ? nil
+            : max(policy.lowestFloorDecibels, levels[levels.count / 10]) + policy.speechDecibels
         trailingQuietFrames = recent.reversed().prefix { isQuiet($0) }.reduce(0) { $0 + $1.frameCount }
+        endedQuietly = trailingQuietFrames >= quietFrames
         windows = []
         next = 0
         state = decide()
@@ -105,7 +114,7 @@ public struct ReleaseTail: Sendable {
     }
 
     private func decide() -> State {
-        if tailFrames >= minimumFrames, trailingQuietFrames >= quietFrames { return .ended(.quiet) }
+        if tailFrames >= minimumFrames, endedQuietly || trailingQuietFrames >= quietFrames { return .ended(.quiet) }
         if tailFrames >= maximumFrames { return .ended(.limit) }
         return .tailing
     }
