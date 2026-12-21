@@ -25,8 +25,8 @@ The prompt guides Qwen; it cannot bypass the validation rules below.
 Qwen proposes a cleaned transcript; the server decides edit by edit what to keep. Each stretch of words Qwen changed is kept only when it cannot change what was said:
 
 - Punctuation and capitalization.
-- Deleted fillers: remaining hesitation sounds, a non-literal “like,” “basically,” “kinda,” “sorta,” “you know,” “I mean,” “kind of,” and “sort of.” “Like” after words such as “I,” “looks,” or “something” is content and stays.
-- Deleted false starts of up to five words that repeat what follows (“is a this is a test,” “sending notific sending me”) or are lowercase one- or two-letter cut-offs.
+- Deleted fillers: remaining hesitation sounds, a non-literal “like,” “basically,” “kinda,” “sorta,” “you know,” “I mean,” “kind of,” and “sort of.” “Like” after words such as “I,” “looks,” or “something” is content and stays, as do phrases the surrounding words make meaningful: “the kind of work,” “do you know,” “what I mean.”
+- Deleted false starts of up to five words that repeat what follows (“is a this is a test,” “sending notific sending me”) or are lowercase one- or two-letter cut-offs, alone or with fillers beside them. Capitalized short words such as “PR” are never cut-offs.
 - Spacing and joins (“in to” → “into”) and respellings to a dictionary term within two letters of it.
 - Explicit spoken corrections verified by the checks below.
 
