@@ -1550,7 +1550,9 @@ final class InlayController: ObservableObject {
                 catch { if interruption == nil { throw error } }
                 pending.spool.finish()
                 try Task.checkCancellation()
-                timing.mark(.drained)
+                // An interrupted take continues past a failed writer. Awaiting
+                // the finished task again only reads its result.
+                if (try? await stopped.value) != nil { timing.mark(.drained) }
                 if pending.audioFile, pending.spool.snapshot().inferenceBytes >= 16_000 {
                     // The uploader tails the same files independently. Deliver while
                     // we still own them, even if the server has gone away.
@@ -1564,7 +1566,7 @@ final class InlayController: ObservableObject {
                 guard let upload = pending.upload else {
                     guard pending.spool.snapshot().inferenceBytes >= 16_000 else { throw AudioRecordingError.noAudio }
                     if sessionID == current { showLocalSave(interruption: interruption) }
-                    timing.ended("saved_locally")
+                    timing.stopped("saved_locally")
                     return // Recovery on a healthy check is always manual-copy, never insertion.
                 }
                 var uploadOutcome = try await upload.value
@@ -1682,7 +1684,7 @@ final class InlayController: ObservableObject {
                 }
                 refreshServer()
             } catch {
-                timing.ended(Task.isCancelled ? "cancelled" : "failed")
+                timing.stopped(Task.isCancelled ? "cancelled" : "failed")
                 pending.upload?.cancel(); pending.destination?.cancel()
                 if !pending.sealed, let id = pending.id {
                     pending.resolved = true

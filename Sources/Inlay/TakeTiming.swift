@@ -14,6 +14,8 @@ struct TakeTiming {
         case result
         /// The delivery outcome is known.
         case delivered
+        /// The take ended without completing; time spent waiting still counts.
+        case stopped
     }
 
     private static let logger = Logger(subsystem: "dev.davis.inlay", category: "take-timing")
@@ -25,7 +27,8 @@ struct TakeTiming {
     /// `ProcessInfo.systemUptime` at key-up, the clock every mark uses.
     let keyUp: TimeInterval
     private var marks: [(milestone: Milestone, time: TimeInterval)] = []
-    private var outcome = "incomplete"
+    private var outcome: String?
+    private var stopReason: String?
     private var audioSeconds: Double?
     private var serverSpeechSeconds: Double?
     private var serverTextSeconds: Double?
@@ -53,9 +56,10 @@ struct TakeTiming {
         outcome = receipt.status
     }
 
-    /// The take stopped without a delivery outcome.
-    mutating func ended(_ reason: String) {
-        if outcome == "incomplete" { outcome = reason }
+    /// The take stopped early. An audio take can already have been copied.
+    mutating func stopped(_ reason: String) {
+        mark(.stopped)
+        stopReason = reason
     }
 
     /// Each milestone reports the time since the one before it, in the order
@@ -69,7 +73,8 @@ struct TakeTiming {
             "\(mark.milestone.rawValue)_ms=\(milliseconds(mark.time - previous))"
         }
         let fields = ["take=\(take.uuidString)", "generation=\(generation?.uuidString ?? "-")", "mode=\(mode)",
-                      "ending=\(ending)", "outcome=\(outcome)"]
+                      "ending=\(ending)", "outcome=\(outcome ?? stopReason ?? "incomplete")"]
+            + (outcome == nil ? [] : stopReason.map { ["stop=\($0)"] } ?? [])
             + stages
             + ["total_ms=\(milliseconds((marks.last?.time ?? keyUp) - keyUp))",
                "audio_ms=\(audioSeconds.map(milliseconds) ?? "-")",
