@@ -249,6 +249,8 @@ final class HotkeyMonitor {
     var onPress: (() -> Bool)?
     var onToggleAudio: (() -> Void)?
     var onRelease: (() -> Void)?
+    /// The trigger key's physical down edge, before any debounce or tap decision.
+    var onKeyDown: (() -> Void)?
     var onCancel: (() -> Void)?
     /// Tap health, not a claim that a particular key event was delivered.
     var onStatusChange: ((Bool) -> Void)?
@@ -501,6 +503,7 @@ final class HotkeyMonitor {
     private func beginHold(flags: CGEventFlags) {
         guard !physicalDown else { return }
         physicalDown = true
+        onKeyDown?()
         armWatchdog()
         let allowsAudio = key == .fn && mode == .hold && audioShortcutEnabled
         let audio = allowsAudio && Self.hasSingleControl(flags)
@@ -528,6 +531,7 @@ final class HotkeyMonitor {
     private func beginCustomHold() {
         guard !physicalDown else { return }
         physicalDown = true
+        onKeyDown?()
         armWatchdog()
         guard !blockedUntilRelease else {
             blockCurrentHold()

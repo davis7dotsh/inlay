@@ -209,6 +209,8 @@ final class InlayController: ObservableObject {
     private var recordingTimer: Timer?
     private var recordingStart: TimeInterval = 0
     private var outputAudioPending = false
+    /// The take whose release tail still holds Mute or Duck in place.
+    private var outputRestoreAfterTail: UUID?
     private var microphoneStartTask: Task<Void, Never>?
     private var recorderStopTask: Task<CapturedAudio, Error>?
     private var deliveryTail: Task<Void, Never>?
@@ -1241,6 +1243,8 @@ final class InlayController: ObservableObject {
         // independently owned and may complete in history.
         let generation = activeGenerationID
         let connection = activeClient
+        recorder.endReleaseTail()
+        outputRestoreAfterTail = nil
         // Stop through the writer's normal drain (queued buffers, converter
         // flush, fsync) rather than cancelling, and let quit wait for it.
         let stopping = isCapturing ? recorder.stopCapture() : nil
@@ -1299,6 +1303,9 @@ final class InlayController: ObservableObject {
             if isCheckingShortcut { appendShortcutCheck("Hold released."); return }
             if !isTestSession { finishDictation() }
         }
+        // A press is the next take, even inside its debounce: nothing spoken
+        // from here on may join the take that was just released.
+        hotkey.onKeyDown = { [weak self] in self?.recorder.endReleaseTail() }
         hotkey.onCancel = { [weak self] in
             guard let self else { return }
             if isCheckingShortcut { appendShortcutCheck("Hold cancelled; microphone stayed off.") }
@@ -1312,6 +1319,8 @@ final class InlayController: ObservableObject {
     @discardableResult
     private func beginDictation(isTest: Bool, audioFile: Bool = false) -> Bool {
         guard !isCapturing, !isShuttingDown, !isRecordingKey else { return false }
+        recorder.endReleaseTail()
+        outputRestoreAfterTail = nil
         outputMuter.restore()
         permissions = PermissionSnapshot.capture()
         stopShortcutCheck()
@@ -1480,10 +1489,19 @@ final class InlayController: ObservableObject {
         // latch behind, matching the failure and cancel paths.
         hotkey.clearLatchedTake()
         outputAudioPending = false
-        recorder.stopAcceptingAudio()
-        outputMuter.restore()
-        guard activity == .recording else { discardCapture(); return }
         let releasedAt = ProcessInfo.processInfo.systemUptime
+        // An ordinary release keeps listening for the end of the last word.
+        // Every other ending closes the microphone in this event turn.
+        let releaseTail = activity == .recording && !atLimit && interruption == nil && !cancelled
+            && releasedAt - recordingStart >= 0.25
+        if releaseTail {
+            // Playback restored now would bleed into the tail.
+            outputMuter.cancelPendingOutputChange()
+        } else {
+            recorder.stopAcceptingAudio()
+            outputMuter.restore()
+        }
+        guard activity == .recording else { discardCapture(); return }
         destinationTask?.finish()
         guard releasedAt - recordingStart >= 0.25 else { discardCapture(); showError("Too short — hold the key, speak, then release."); return }
         guard let connection = activeClient, let spool = activeSpool, let endpoint = spool.manifest.endpoint else {
@@ -1520,7 +1538,15 @@ final class InlayController: ObservableObject {
         }
         activeGenerationID = nil; activeClient = nil; self.uploadTask = nil; activeSpool = nil
         destinationTask = nil; insertionDestination = nil; recordingListHint = nil; recordingInputName = nil
-        let stopped = recorder.stopCapture()
+        if releaseTail { outputRestoreAfterTail = current }
+        let stopped = releaseTail
+            ? recorder.stopCaptureAfterReleaseTail { [weak self] in
+                // A newer take restored already and may have muted again.
+                guard let self, outputRestoreAfterTail == current else { return }
+                outputRestoreAfterTail = nil
+                outputMuter.restore()
+            }
+            : recorder.stopCapture()
         recorderStopTask = stopped
         let precedingDelivery = deliveryTail
         let task = Task { [weak self] in
@@ -1542,8 +1568,18 @@ final class InlayController: ObservableObject {
             do {
                 // A salvaged take lives in the spool even if its local capture
                 // died; the spool, not the stop result, is the recording.
-                do { _ = try await stopped.value }
-                catch { if interruption == nil { throw error } }
+                let captured: CapturedAudio?
+                do { captured = try await stopped.value }
+                catch {
+                    if interruption == nil { throw error }
+                    captured = nil
+                }
+                if captured?.peak == 0 {
+                    // Every sample is exactly zero: the microphone delivered
+                    // nothing, which is not the same as nobody speaking.
+                    if let discardError = discardRecording(pending.spool) { announceOutcome(discardError, .failure) }
+                    throw AudioRecordingError.noAudio
+                }
                 pending.spool.finish()
                 try Task.checkCancellation()
                 if pending.audioFile, pending.spool.snapshot().inferenceBytes >= 16_000 {
@@ -2044,6 +2080,7 @@ final class InlayController: ObservableObject {
 
     private func restForSystem() {
         latestAudioRequest = nil
+        recorder.endReleaseTail()
         stopShortcutCheck()
         closeCancelledDeliveries()
         // Salvage a live take (best effort before suspend) and leave sealed

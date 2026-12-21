@@ -144,7 +144,8 @@ final class SystemOutputMuter {
         }
     }
 
-    private func cancelPendingOutputChange() {
+    /// Applies nothing new while keeping what is already applied until restore().
+    func cancelPendingOutputChange() {
         pendingOutput = nil
         settlingTask?.cancel()
         settlingTask = nil

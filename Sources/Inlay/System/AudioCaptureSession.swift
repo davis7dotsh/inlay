@@ -8,29 +8,64 @@ final class AudioCaptureRequest: @unchecked Sendable {
     let id = UUID()
     /// Durable destination for this take's PCM.
     let spool: RecordingSpool
-    private enum State { case open, released, cancelled }
+    /// `tailing` follows an ordinary key release: the microphone stays admitted
+    /// until the take's last word has ended or something closes admission.
+    private enum State { case open, tailing, released, cancelled }
     private let lock = NSLock()
     private var state: State = .open
+    private var admissionWaiter: CheckedContinuation<Void, Never>?
 
     init(spool: RecordingSpool) {
         self.spool = spool
     }
 
-    var acceptsAudio: Bool { lock.withLock { state == .open } }
+    var acceptsAudio: Bool { lock.withLock { state == .open || state == .tailing } }
+    var isTailing: Bool { lock.withLock { state == .tailing } }
     var isReleased: Bool { lock.withLock { state == .released } }
     var isCancelled: Bool { lock.withLock { state == .cancelled } }
 
-    func release() {
-        lock.withLock { if state == .open { state = .released } }
+    func beginReleaseTail() {
+        lock.withLock { if state == .open { state = .tailing } }
     }
 
-    func cancel() { lock.withLock { state = .cancelled } }
+    func release() {
+        close { if state == .open || state == .tailing { state = .released } }
+    }
+
+    func cancel() { close { state = .cancelled } }
+
+    private func close(_ change: () -> Void) {
+        let waiter = lock.withLock {
+            change()
+            defer { admissionWaiter = nil }
+            return admissionWaiter
+        }
+        waiter?.resume()
+    }
+
+    /// Returns once admission is closed, closing it at `deadline` if nothing
+    /// else has. Only the take's own stop task waits.
+    func admissionClosed(by deadline: ContinuousClock.Instant) async {
+        let timer = Task {
+            do { try await Task.sleep(until: deadline, tolerance: .zero, clock: .continuous) } catch { return }
+            release()
+        }
+        await withCheckedContinuation { continuation in
+            let waiting = lock.withLock {
+                guard state == .tailing else { return false }
+                admissionWaiter = continuation
+                return true
+            }
+            if !waiting { continuation.resume() }
+        }
+        timer.cancel()
+    }
 
     func requireOpen() throws {
         try lock.withLock {
             switch state {
             case .open: break
-            case .released: throw AudioRecordingError.noAudio
+            case .tailing, .released: throw AudioRecordingError.noAudio
             case .cancelled: throw AudioRecordingError.cancelled
             }
         }
