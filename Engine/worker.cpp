@@ -55,6 +55,16 @@ constexpr size_t maxSamples = PARAKEET_SAMPLE_RATE * maxRecordingSeconds;
 // detected pauses; anything up to one window is a single unchanged pass.
 constexpr size_t windowSamples = PARAKEET_SAMPLE_RATE * 120;
 constexpr size_t preferredCutSamples = PARAKEET_SAMPLE_RATE * 60;
+// Greedy TDT decoding can go quiet partway through a window and emit nothing
+// for the speech that follows. When Silero still hears at least this much
+// speech after the last decoded token, decoding resumes from that point.
+constexpr size_t uncoveredSpeechSamples = PARAKEET_SAMPLE_RATE * 2;
+constexpr size_t resumeLeadSamples = PARAKEET_SAMPLE_RATE / 5;
+constexpr int maxResumes = 8;
+// A brief take that starts and ends mid-word can decode to nothing. Silence
+// on both sides gives the encoder the context it needs; retried only then.
+constexpr size_t paddingSamples = PARAKEET_SAMPLE_RATE / 2;
+constexpr size_t paddedRetryLimit = PARAKEET_SAMPLE_RATE * 30;
 
 void emit(const json &event) {
     std::cout << event.dump(-1, ' ', false, json::error_handler_t::replace) << '\n' << std::flush;
@@ -154,9 +164,15 @@ std::string trim(std::string text) {
     return text.substr(first, text.find_last_not_of(space) - first + 1);
 }
 
+struct Span {
+    size_t start;
+    size_t end;
+};
+
 struct Window {
     size_t end; // Relative to the front of the rolling PCM buffer.
     bool hasSpeech;
+    std::vector<Span> speech = {}; // Detected speech inside [0, end).
 };
 
 // Look a little past the furthest possible cut. That gives Silero context
@@ -180,11 +196,20 @@ std::optional<Window> nextWindow(whisper_vad_context *vad, const std::vector<flo
         whisper_vad_free_segments);
     if (!speech) return std::nullopt;
     const int count = whisper_vad_segments_n_segments(speech.get());
-    if (last || count == 0) return Window{limit, count > 0};
-
     const auto toSample = [](float centiseconds) {
         return static_cast<size_t>(centiseconds * (PARAKEET_SAMPLE_RATE / 100));
     };
+    const auto spansBefore = [&](size_t end) {
+        std::vector<Span> spans;
+        for (int i = 0; i < count; ++i) {
+            const size_t start = toSample(whisper_vad_segments_get_segment_t0(speech.get(), i));
+            const size_t stop = std::min(end, toSample(whisper_vad_segments_get_segment_t1(speech.get(), i)));
+            if (start < stop) spans.push_back({start, stop});
+        }
+        return spans;
+    };
+    if (last || count == 0) return Window{limit, count > 0, spansBefore(limit)};
+
     size_t cut = limit, longest = 0;
     const auto considerPause = [&](size_t start, size_t end) {
         start = std::max(start, preferredCutSamples);
@@ -202,7 +227,81 @@ std::optional<Window> nextWindow(whisper_vad_context *vad, const std::vector<flo
     }
     considerPause(previousEnd, limit);
     const auto firstSpeech = toSample(whisper_vad_segments_get_segment_t0(speech.get(), 0));
-    return Window{cut, firstSpeech < cut};
+    return Window{cut, firstSpeech < cut, spansBefore(cut)};
+}
+
+struct Decoded {
+    std::string text;
+    size_t covered = 0; // Samples up to the end of the last decoded token.
+};
+
+std::optional<Decoded> decodeOnce(parakeet_context *context, const parakeet_full_params &parameters,
+                                  const float *samples, size_t count) {
+    // The full API, unlike parakeet_chunk, also handles windows longer
+    // than the model's nominal encoder context without truncation.
+    if (parakeet_full(context, parameters, samples, static_cast<int>(count)) != 0) return std::nullopt;
+    Decoded decoded;
+    int64_t lastFrame = 0;
+    for (int i = 0; i < parakeet_full_n_segments(context); ++i) {
+        decoded.text += parakeet_full_get_segment_text(context, i);
+        for (int j = 0; j < parakeet_full_n_tokens(context, i); ++j) {
+            lastFrame = std::max(lastFrame, parakeet_full_get_token_data(context, i, j).t1);
+        }
+    }
+    decoded.text = trim(std::move(decoded.text));
+    // Token times count mel frames, one per hop.
+    decoded.covered = std::min(count, static_cast<size_t>(lastFrame) * PARAKEET_HOP_LENGTH);
+    return decoded;
+}
+
+std::optional<Decoded> decode(parakeet_context *context, const parakeet_full_params &parameters,
+                              const float *samples, size_t count) {
+    auto decoded = decodeOnce(context, parameters, samples, count);
+    if (!decoded || !decoded->text.empty() || count > paddedRetryLimit) return decoded;
+    std::vector<float> padded(count + 2 * paddingSamples, 0.0f);
+    std::copy(samples, samples + count, padded.begin() + paddingSamples);
+    decoded = decodeOnce(context, parameters, padded.data(), padded.size());
+    if (!decoded) return decoded;
+    decoded->covered = std::min(count, decoded->covered - std::min(decoded->covered, paddingSamples));
+    if (!decoded->text.empty()) std::fputs("inlay-engine: decoded a brief take after padding it with silence\n", stderr);
+    return decoded;
+}
+
+// Where decoding should resume when detected speech outlasts the transcript.
+std::optional<size_t> resumePoint(const std::vector<Span> &speech, size_t covered) {
+    size_t uncovered = 0;
+    for (const auto &span : speech) {
+        if (span.end > covered) uncovered += span.end - std::max(span.start, covered);
+    }
+    if (uncovered < uncoveredSpeechSamples) return std::nullopt;
+    for (const auto &span : speech) {
+        if (span.end <= covered) continue;
+        // Mid-speech, continue from the last token; after a pause, lead in
+        // with a little of the silence before the next phrase.
+        return span.start <= covered ? covered : std::max(covered, span.start - std::min(span.start, resumeLeadSamples));
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> decodeWindow(parakeet_context *context, const parakeet_full_params &parameters,
+                                        const float *samples, const Window &window) {
+    std::string text;
+    size_t from = 0;
+    for (int resumes = 0; resumes <= maxResumes; ++resumes) {
+        const auto decoded = decode(context, parameters, samples + from, window.end - from);
+        if (!decoded) return std::nullopt;
+        if (decoded->text.empty()) break;
+        if (!text.empty()) text += ' ';
+        text += decoded->text;
+        const auto next = resumePoint(window.speech, from + decoded->covered);
+        if (!next || *next <= from || window.end - *next < minSamples) break;
+        std::fprintf(stderr, "inlay-engine: decoding stopped at %.1f s of a %.1f s window; resuming at %.1f s\n",
+                     static_cast<double>(from + decoded->covered) / PARAKEET_SAMPLE_RATE,
+                     static_cast<double>(window.end) / PARAKEET_SAMPLE_RATE,
+                     static_cast<double>(*next) / PARAKEET_SAMPLE_RATE);
+        from = *next;
+    }
+    return text;
 }
 
 std::optional<std::string> stringField(const json &request, const char *key) {
@@ -314,20 +413,14 @@ void transcribe(parakeet_context *context, whisper_vad_context *vad, int threads
             return;
         }
         if (window->hasSpeech) {
-            // The full API, unlike parakeet_chunk, also handles windows longer
-            // than the model's nominal encoder context without truncation.
-            if (parakeet_full(context, parameters, samples.data(), static_cast<int>(window->end)) != 0) {
+            const auto part = decodeWindow(context, parameters, samples.data(), *window);
+            if (!part) {
                 emitError("Local transcription failed. Retry transcription.", *id);
                 return;
             }
-            std::string part;
-            for (int i = 0; i < parakeet_full_n_segments(context); ++i) {
-                part += parakeet_full_get_segment_text(context, i);
-            }
-            part = trim(std::move(part));
-            if (!part.empty()) {
+            if (!part->empty()) {
                 if (!text.empty()) text += ' ';
-                text += part;
+                text += *part;
             }
         }
         done += window->end;
@@ -422,7 +515,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     json ready = {{"type", "ready"},
-        {"engineVersion", std::string("parakeet.cpp/") + parakeet_version() + "-inlay-resident1"}};
+        {"engineVersion", std::string("parakeet.cpp/") + parakeet_version() + "-inlay-resident2"}};
     emit(ready);
 
     // Fixed-size reads prevent a malformed caller from allocating unbounded RAM.

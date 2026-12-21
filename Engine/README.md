@@ -31,6 +31,8 @@ The helper streams the WAV through a reusable buffer of at most 121 seconds of m
 
 Parakeet uses greedy TDT decoding, resets its state for each window, and returns punctuation and capitalization. Its encoder memory grows quadratically with the length of its input, so no ASR window exceeds 120 seconds. For long takes the helper looks up to one second ahead and cuts in the longest detected pause within the window's second minute, or at the limit if there is no such pause. The unused audio carries forward to the next window, silent windows are skipped, and nonempty transcripts are joined with a space.
 
+Greedy decoding can stop emitting text partway through a window even though speech continues. After each pass the helper compares the end of the last decoded token with Silero's speech segments; when at least two seconds of detected speech remain, it decodes again from that point (at most eight times per window) and joins the text. A take of up to 30 seconds that decodes to nothing despite detected speech is retried once with half a second of silence on each side, which recovers brief takes that start and end mid-word. Both cases log a line to stderr without transcript text. Detected speech that still decodes to nothing is returned as an empty transcript.
+
 The server keeps the model warm. Terminating the helper cancels active work. `{"type":"quit"}`, stdin EOF, or parent death releases it. Native dependencies and Metal source are embedded in the speech executable. whisper.cpp remains linked for Silero; no Whisper recognition model is loaded.
 
 ## Verify

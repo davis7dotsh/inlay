@@ -741,6 +741,8 @@ final class InlayController: ObservableObject {
             discardCapture()
         } else if let pending = pendingDictations.last(where: { $0.session == sessionID }),
                   !pending.settlingReceipt {
+            // Nothing said after Cancel may join the take, even inside its tail.
+            recorder.endReleaseTail()
             if pending.spool.manifest.isTest { discardPendingTest(pending) }
             // A take saved only on this Mac is never pasted, so there is nothing to undo.
             else if pending.upload == nil { pending.gate.keepInHistory() }
@@ -1551,6 +1553,10 @@ final class InlayController: ObservableObject {
         let precedingDelivery = deliveryTail
         let task = Task { [weak self] in
             guard let self else { return }
+            var timing = TakeTiming(take: current, mode: test ? "test" : pending.audioFile ? "audio" : "text",
+                                    ending: cancelled ? "cancelled" : interruption != nil ? "interrupted" : atLimit ? "limit" : "release",
+                                    keyUp: releasedAt)
+            defer { timing.log(generation: pending.id) }
             defer {
                 pending.gate.decide(insert: false)
                 clearUndo(for: pending)
@@ -1582,11 +1588,15 @@ final class InlayController: ObservableObject {
                 }
                 pending.spool.finish()
                 try Task.checkCancellation()
+                // An interrupted take continues past a failed writer. Awaiting
+                // the finished task again only reads its result.
+                if (try? await stopped.value) != nil { timing.mark(.drained) }
                 if pending.audioFile, pending.spool.snapshot().inferenceBytes >= 16_000 {
                     // The uploader tails the same files independently. Deliver while
                     // we still own them, even if the server has gone away.
                     let receipt = await deliverAudio(pending, since: clipboardCount)
                     pending.audioReceipt = receipt
+                    timing.delivered(receipt)
                     try Task.checkCancellation()
                     do { try pending.spool.update { $0.audioReceipt = receipt } }
                     catch { pendingPersistenceError = "Could not save audio copy status. The recording will still upload." }
@@ -1594,6 +1604,7 @@ final class InlayController: ObservableObject {
                 guard let upload = pending.upload else {
                     guard pending.spool.snapshot().inferenceBytes >= 16_000 else { throw AudioRecordingError.noAudio }
                     if sessionID == current { showLocalSave(interruption: interruption) }
+                    timing.stopped("saved_locally")
                     return // Recovery on a healthy check is always manual-copy, never insertion.
                 }
                 var uploadOutcome = try await upload.value
@@ -1645,12 +1656,14 @@ final class InlayController: ObservableObject {
                 }
                 // The server now holds the complete take durably.
                 pending.spool.delete()
+                timing.mark(.sealed)
                 try Task.checkCancellation()
                 if !result.status.isTerminal {
                     result = try await connection.events(id) { [weak self] record in
                         await self?.applyProgress(record, session: current)
                     }
                 }
+                timing.received(result)
                 try Task.checkCancellation()
                 guard result.status == .completed else {
                     pending.resolved = true // Terminal on the server; visible in History.
@@ -1675,6 +1688,7 @@ final class InlayController: ObservableObject {
                 let deliveryDestination = rebasedDestination(resolved)
                 var receipt = await deliver(result, to: deliveryDestination, anchor: anchor, isTest: test,
                                             clipboardCount: clipboardCount, session: current, pending: pending)
+                timing.delivered(receipt)
                 // Quitting before dispatch records no outcome, so the take is
                 // offered for copy after relaunch.
                 if Task.isCancelled, pending.gate.state == .deliver { throw CancellationError() }
@@ -1708,6 +1722,7 @@ final class InlayController: ObservableObject {
                 }
                 refreshServer()
             } catch {
+                timing.stopped(Task.isCancelled ? "cancelled" : "failed")
                 pending.upload?.cancel(); pending.destination?.cancel()
                 if !pending.sealed, let id = pending.id {
                     pending.resolved = true
