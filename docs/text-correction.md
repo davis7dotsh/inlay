@@ -1,6 +1,6 @@
 # Dictionary and cleanup
 
-The server processes each complete take in this order: Parakeet → mechanical cleanup → dictionary → list formatting → optional Qwen → dictionary → rewrite validation → composition. The Mac receives a finished result for insertion. Models and installation are covered in the [server guide](../Server/README.md#models).
+The server processes each complete take in this order: Parakeet → mechanical cleanup → dictionary → list formatting → optional Qwen → dictionary → edit review → rewrite validation → composition. The Mac receives a finished result for insertion. Models and installation are covered in the [server guide](../Server/README.md#models).
 
 ## Dictionary and vocabulary
 
@@ -20,7 +20,23 @@ The shared **Cleanup instructions** field is the Qwen system prompt. Its default
 
 The prompt guides Qwen; it cannot bypass the validation rules below.
 
+## Edit review
+
+Qwen proposes a cleaned transcript; the server decides edit by edit what to keep. Each stretch of words Qwen changed is kept only when it cannot change what was said:
+
+- Punctuation and capitalization.
+- Deleted fillers: remaining hesitation sounds, a non-literal “like,” “basically,” “kinda,” “sorta,” “you know,” “I mean,” “kind of,” and “sort of.” “Like” after words such as “I,” “looks,” or “something” is content and stays.
+- Deleted false starts of up to five words that repeat what follows (“is a this is a test,” “sending notific sending me”) or are lowercase one- or two-letter cut-offs.
+- Spacing and joins (“in to” → “into”) and respellings to a dictionary term within two letters of it.
+- Explicit spoken corrections verified by the checks below.
+
+Every other word change reverts to your wording, including substitutions, insertions, longer deletions, and anything touching a number, quantity, or negation. History notes how many suggested changes were not applied; the full proposal is stored in the record's `proposedText`.
+
+Qwen is skipped when a take ends with sentence punctuation and has no fillers, repeats, cut-offs, correction cues, long unpunctuated runs, or near-misses of dictionary terms. A lone “like” does not trigger it. History shows these takes as skipped.
+
 ## Preservation checks
+
+After edit review, the remaining text must still pass these whole-text checks; otherwise the cleaned source is kept.
 
 - List formatting preserves standalone numeric answers and spoken numbering, including resumed, skipped, repeated, or out-of-order numbers. Qwen cannot create or advance list continuation state.
 - Cleanup rejects changed list markers, unsupported dictionary names, lost answers, changed quantities/negations, excessive wording changes, and model control tokens or response preambles.

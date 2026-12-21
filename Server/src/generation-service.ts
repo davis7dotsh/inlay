@@ -61,7 +61,7 @@ import { cleanTranscript, removeEnglishHesitations } from "./domain/cleaner.ts";
 import { composeDictation } from "./domain/composition.ts";
 import { formatSpokenList } from "./domain/lists.ts";
 import { evaluateCorrectionInWorker } from "./domain/correction-runtime.ts";
-import { modelHints, processingRecord } from "./domain/correction.ts";
+import { modelHints, processingRecord, worthProofreading } from "./domain/correction.ts";
 
 const MAX_ACTIVE_GENERATIONS = 12;
 const WAV_HEADER_BYTES = 44;
@@ -1813,10 +1813,12 @@ export class GenerationService {
     if (!settings.textCorrectionEnabled) return make("disabled");
     if (!text) return make("skipped", { reason: "No text to correct." });
     const parts = proofreadingParts(text);
+    // Clean text gives the model nothing to do that review would keep.
+    if (parts.every((part) => !worthProofreading(part.text, terms))) return make("skipped");
     const results: ProofreadPart[] = [];
     for (const part of parts) {
       const core = part.text.trim();
-      if (!core) {
+      if (!core || !worthProofreading(core, terms)) {
         results.push({ ...part, status: "unchanged", outputText: part.text });
         continue;
       }
@@ -1888,18 +1890,27 @@ export class GenerationService {
       );
       signal.throwIfAborted();
       const candidate = applyDictionary(settings.dictionary, proof.text.trim(), 24 * 1024);
-      const evaluation = await evaluateCorrectionInWorker(text, candidate, terms, signal);
+      // Review keeps the model's safe edits and reverts the rest, so one bad
+      // word change no longer discards the whole cleanup.
+      const review = await evaluateCorrectionInWorker(text, candidate, terms, signal);
       signal.throwIfAborted();
       const extra = {
         proposedText: candidate,
-        verifiedRepairs: evaluation.verifiedRepairs,
+        verifiedRepairs: review.verifiedRepairs,
         processingSeconds: proof.processingSeconds,
         engineVersion: proof.engineVersion,
         modelSHA256: proof.modelSHA256,
       };
-      return evaluation.rejectionReason
-        ? { ...extra, status: "rejected", outputText: text, reason: evaluation.rejectionReason }
-        : { ...extra, status: candidate === text ? "unchanged" : "applied", outputText: candidate };
+      if (review.rejectionReason)
+        return { ...extra, status: "rejected", outputText: text, reason: review.rejectionReason };
+      return {
+        ...extra,
+        status: review.text === text ? "unchanged" : "applied",
+        outputText: review.text,
+        reason: review.droppedEdits
+          ? `Kept your wording for ${review.droppedEdits} suggested ${review.droppedEdits === 1 ? "change" : "changes"}.`
+          : undefined,
+      };
     } catch (error) {
       signal.throwIfAborted();
       return {
