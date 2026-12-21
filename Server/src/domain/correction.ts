@@ -687,22 +687,40 @@ function recognizedTerms(text: string, candidates: Set<string>) {
 // Words the cleanup model may delete on its own. Everything else it removes
 // must be a restart of what follows or a verified spoken correction.
 const fillerWords = new Set([...hesitations, "hmm", "like", "basically", "kinda", "sorta"]);
-const fillerPhrases = new Set(["you know", "i mean", "kind of", "sort of"]);
+const split = (list: string) => new Set(list.split(" "));
 // "like" after these words is a verb or a comparison, never a filler.
-const likeIsContent = new Set(
-  "i you we they would really don't didn't doesn't not look looks looked feel feels felt seem seems sound sounds something anything nothing stuff things more".split(
-    " ",
-  ),
+const likeIsContent = split(
+  "i you we they would really don't didn't doesn't not look looks looked feel feels felt seem seems sound sounds something anything nothing stuff things more",
 );
+// A filler phrase is part of the sentence after, or before, these words:
+// "the kind of work", "do you know", "you know what", "what I mean".
+const categoryWords = split(
+  "the a an this that these those what which some any every each same other another one no all many few different certain right wrong whatever",
+);
+const fillerPhrases: Record<string, { after: Set<string>; before: Set<string> }> = {
+  "kind of": { after: categoryWords, before: new Set() },
+  "sort of": { after: categoryWords, before: new Set() },
+  "you know": {
+    after: split(
+      "do did does don't didn't doesn't if as when what how that let once unless until because should would could might may will can",
+    ),
+    before: split("what how that if when where why who whether"),
+  },
+  "i mean": {
+    after: split(
+      "what that how when where why if do did does know see understand everything whatever",
+    ),
+    before: split("it this by"),
+  },
+};
 // Real words too short or too common to be read as a cut-off fragment.
-const commonWords = new Set(
-  "a i an as at be by do go he if in is it me my no of oh ok on or so to up us we am hi the and for you can not but all any her his our out one she was who how new now see way may day get got let put too use had has him its off old own per set yes yet are".split(
-    " ",
-  ),
+const commonWords = split(
+  "a i an as at be by do go he if in is it me my no of oh ok on or so to up us we am hi the and for you can not but all any her his our out one she was who how new now see way may day get got let put too use had has him its off old own per set yes yet are",
 );
 const maxDeletedWords = 5;
 const restartLookahead = 6;
 
+/** A stretch the model changed, with the source words on either side of it. */
 type Edit = { removed: Token[]; added: Token[]; preceding: Token[]; following: Token[] };
 
 /** One token per written word; contractions stay whole so text can be rebuilt. */
@@ -714,30 +732,46 @@ function surfaceTokens(text: string): Token[] {
   }));
 }
 
+const wordsOf = (input: Token[]) => input.map((token) => token.word);
 const isSensitive = (word: string) =>
   isNegative(word) || quantities.has(word) || /\p{N}/u.test(word);
-/** A lowercase one- or two-letter scrap such as "s" or "cl"; "PR" and "UI" are not. */
-const isCutOff = (surface: string) => /^\p{Ll}{1,2}$/u.test(surface) && !commonWords.has(surface);
+/**
+ * Where the lowercase one- or two-letter scraps such as "s" or "cl" start.
+ * Tied to each written word, so "PR" stays a word even if "pr" also appears.
+ */
 const cutOffs = (text: string, input: Token[]) =>
   new Set(
     input
-      .filter((token) => isCutOff(text.slice(token.start, token.end)))
-      .map((token) => token.word),
+      .filter((token) => {
+        const surface = text.slice(token.start, token.end);
+        return /^\p{Ll}{1,2}$/u.test(surface) && !commonWords.has(surface);
+      })
+      .map((token) => token.start),
   );
 const beginsLike = (fragment: string, word: string | undefined) =>
   word !== undefined &&
   (fragment === word || (word.startsWith(fragment) && !commonWords.has(fragment)));
 
-/** Whether every word is a filler in its position; `previous` is the word before the first. */
-function areFillers(wordsToCheck: string[], previous: string | undefined) {
+/**
+ * Whether every word is a filler where it stands. `previous` and `next` are
+ * the words on either side of the stretch.
+ */
+function areFillers(
+  wordsToCheck: string[],
+  previous: string | undefined,
+  next: string | undefined,
+) {
   for (let index = 0; index < wordsToCheck.length; index++) {
     const word = wordsToCheck[index]!;
-    const next = wordsToCheck[index + 1];
-    if (next !== undefined && fillerPhrases.has(`${word} ${next}`)) {
+    const before = index === 0 ? previous : wordsToCheck[index - 1];
+    const phrase = fillerPhrases[`${word} ${wordsToCheck[index + 1]}`];
+    if (phrase) {
+      const after = index + 2 < wordsToCheck.length ? wordsToCheck[index + 2] : next;
+      if (before !== undefined && phrase.after.has(before)) return false;
+      if (after !== undefined && phrase.before.has(after)) return false;
       index++;
       continue;
     }
-    const before = index === 0 ? previous : wordsToCheck[index - 1];
     if (!fillerWords.has(word)) return false;
     if (word === "like" && before !== undefined && likeIsContent.has(before)) return false;
   }
@@ -749,37 +783,38 @@ function areFillers(wordsToCheck: string[], previous: string | undefined) {
  * is a test", "sending notific sending me". Only the word where they broke
  * off may differ, and it must be a cut-off or begin like its replacement.
  */
-function isRestart(
-  removed: string[],
-  preceding: string[],
-  following: string[],
-  fragments: Set<string>,
-) {
-  const isScrap = (word: string) => fragments.has(word) || hesitations.has(word);
+function isRestart(edit: Edit, fragments: Set<number>) {
+  const removed = wordsOf(edit.removed);
+  const preceding = wordsOf(edit.preceding);
+  const following = wordsOf(edit.following);
+  const isScrap = (token: Token) => fragments.has(token.start) || hesitations.has(token.word);
   // Cut-offs, alone or mixed with fillers ("s basically"); a filler on its
-  // own is judged by areFillers, which knows when "like" is content.
-  if (removed.some(isScrap) && removed.every((word) => isScrap(word) || fillerWords.has(word)))
+  // own is judged by areFillers, which knows when it is content.
+  if (
+    edit.removed.some(isScrap) &&
+    edit.removed.every((token) => isScrap(token) || fillerWords.has(token.word))
+  )
     return true;
   const last = removed.length - 1;
   const repeatsFollowing =
     removed.slice(0, last).every((word, index) => beginsLike(word, following[index])) &&
     (beginsLike(removed[last]!, following[last]) ||
       (last > 0 &&
-        (isScrap(removed[last]!) ||
+        (isScrap(edit.removed[last]!) ||
           (following[last] !== undefined && removed[last]![0] === following[last]![0]))));
   if (repeatsFollowing) return true;
   // "and make it and make a PR": the tail repeats the words just before it.
   const tail = removed.slice(1);
   return (
     tail.length > 0 &&
-    (tail.length > 1 || isScrap(removed[0]!) || fillerWords.has(removed[0]!)) &&
+    (tail.length > 1 || isScrap(edit.removed[0]!) || fillerWords.has(removed[0]!)) &&
     same(tail, preceding.slice(-tail.length))
   );
 }
 
-function acceptsEdit(edit: Edit, termSpellings: Set<string>, fragments: Set<string>) {
-  const removed = edit.removed.map((token) => token.word);
-  const added = edit.added.map((token) => token.word);
+function acceptsEdit(edit: Edit, termSpellings: Set<string>, fragments: Set<number>) {
+  const removed = wordsOf(edit.removed);
+  const added = wordsOf(edit.added);
   if (!removed.length || [...removed, ...added].some(isSensitive)) return false;
   if (added.length) {
     const from = removed.join("");
@@ -793,30 +828,41 @@ function acceptsEdit(edit: Edit, termSpellings: Set<string>, fragments: Set<stri
   if (removed.length > maxDeletedWords) return false;
   // Deleting one of two repeated stretches can be described at several
   // offsets ("that is [uh that is]" or "that [is uh that] is"); try each.
-  const preceding = edit.preceding.map((token) => token.word);
-  const following = edit.following.map((token) => token.word);
-  const placements = [{ removed, preceding, following }];
-  for (let last = placements[0]!; last.removed[0] === last.following[0];) {
+  const placements = [edit];
+  for (let last = edit; last.removed[0]!.word === last.following[0]?.word;) {
     last = {
+      added: [],
       removed: [...last.removed.slice(1), last.following[0]!],
       preceding: [...last.preceding, last.removed[0]!],
       following: last.following.slice(1),
     };
     if (placements.push(last) > restartLookahead) break;
   }
-  for (let first = placements[0]!; first.removed.at(-1) === first.preceding.at(-1);) {
+  for (let first = edit; first.removed.at(-1)!.word === first.preceding.at(-1)?.word;) {
     first = {
+      added: [],
       removed: [first.preceding.at(-1)!, ...first.removed.slice(0, -1)],
       preceding: first.preceding.slice(0, -1),
       following: [first.removed.at(-1)!, ...first.following],
     };
     if (placements.push(first) > 2 * restartLookahead) break;
   }
-  return placements.some(
-    (placement) =>
-      areFillers(placement.removed, placement.preceding.at(-1)) ||
-      isRestart(placement.removed, placement.preceding, placement.following, fragments),
-  );
+  const fillers = (removed: Token[], before: Token[], after: Token[]) =>
+    areFillers(wordsOf(removed), before.at(-1)?.word, after[0]?.word);
+  return placements.some(({ removed, preceding, following }) => {
+    if (fillers(removed, preceding, following)) return true;
+    if (isRestart({ removed, added: [], preceding, following }, fragments)) return true;
+    // Fillers on one side of a false start: "I mean, the s [the server]".
+    for (let cut = 1; cut < removed.length; cut++) {
+      const head = removed.slice(0, cut);
+      const tail = removed.slice(cut);
+      const restartOf = (part: Token[], before: Token[]) =>
+        isRestart({ removed: part, added: [], preceding: before, following }, fragments);
+      if (fillers(head, preceding, tail) && restartOf(tail, [...preceding, ...head])) return true;
+      if (restartOf(head, preceding) && fillers(tail, head, following)) return true;
+    }
+    return false;
+  });
 }
 
 /**
@@ -933,11 +979,13 @@ export function worthProofreading(text: string, preferredTerms: string[] = []) {
   let sinceSentenceEnd = 0;
   for (let index = 0; index < input.length; index++) {
     const word = input[index]!.word;
+    const previous = input[index - 1]?.word;
     const next = input[index + 1]?.word;
-    if (fragments.has(word) || (word !== "like" && areFillers([word], input[index - 1]?.word)))
+    if (fragments.has(input[index]!.start)) return true;
+    if (word !== "like" && areFillers([word], previous, next)) return true;
+    if (next !== undefined && areFillers([word, next], previous, input[index + 2]?.word))
       return true;
-    if (next !== undefined && (fillerPhrases.has(`${word} ${next}`) || beginsLike(word, next)))
-      return true;
+    if (next !== undefined && beginsLike(word, next)) return true;
     if (next !== undefined && word === input[index + 2]?.word && next === input[index + 3]?.word)
       return true;
     // A near miss of a dictionary term is something the model can respell.
