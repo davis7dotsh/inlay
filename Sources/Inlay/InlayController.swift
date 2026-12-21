@@ -1571,6 +1571,7 @@ final class InlayController: ObservableObject {
                     applyConfiguration(configuration.configuration)
                 }
             }
+            var rejectedSilence = false
             do {
                 // A salvaged take lives in the spool even if its local capture
                 // died; the spool, not the stop result, is the recording.
@@ -1583,6 +1584,7 @@ final class InlayController: ObservableObject {
                 if captured?.isDigitalSilence == true {
                     // Every input sample is exactly zero: the microphone delivered
                     // nothing, which is not the same as nobody speaking.
+                    rejectedSilence = true
                     if let discardError = discardRecording(pending.spool) { announceOutcome(discardError, .failure) }
                     throw AudioRecordingError.noAudio
                 }
@@ -1726,12 +1728,18 @@ final class InlayController: ObservableObject {
                 pending.upload?.cancel(); pending.destination?.cancel()
                 if !pending.sealed, let id = pending.id {
                     pending.resolved = true
-                    Task { try? await connection.cancel(id) }
+                    Task { [rejectedSilence] in
+                        try? await connection.cancel(id)
+                        // A take the microphone never filled is not a History entry.
+                        if rejectedSilence { try? await connection.delete(id) }
+                    }
                 }
                 guard !Task.isCancelled else { return }
                 // Unless the user discarded it, an unsealed take stays on disk
                 // and is uploaded again once the server can take it.
-                let saved = !test && FileManager.default.fileExists(atPath: pending.spool.directory.path)
+                // A spool whose discard failed is never recovered, so it is not saved.
+                let saved = !test && !failedDiscards.contains(pending.spool.id)
+                    && FileManager.default.fileExists(atPath: pending.spool.directory.path)
                     && pending.spool.snapshot().inferenceBytes / 4 >= 4_000
                 let failure = saved
                     ? "Recording saved on this Mac. Inlay will transcribe it when the server is reachable."
