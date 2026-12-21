@@ -1574,8 +1574,8 @@ final class InlayController: ObservableObject {
                     if interruption == nil { throw error }
                     captured = nil
                 }
-                if captured?.peak == 0 {
-                    // Every sample is exactly zero: the microphone delivered
+                if captured?.isDigitalSilence == true {
+                    // Every input sample is exactly zero: the microphone delivered
                     // nothing, which is not the same as nobody speaking.
                     if let discardError = discardRecording(pending.spool) { announceOutcome(discardError, .failure) }
                     throw AudioRecordingError.noAudio

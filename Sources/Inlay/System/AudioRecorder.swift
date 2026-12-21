@@ -9,6 +9,9 @@ struct CapturedAudio: Sendable {
     let duration: TimeInterval
     /// Absolute sample peak, in the range 0...1 for normal microphone audio.
     let peak: Float
+    /// Every admitted sample on every input channel was exactly zero: the
+    /// microphone delivered nothing. A silent mix of live channels is not this.
+    let isDigitalSilence: Bool
 
     /// Removes temporary capture directories written by earlier builds.
     static func cleanupOrphans(in temporaryDirectory: URL = InlayTemporaryDirectory.url) {
@@ -360,6 +363,7 @@ final class RecordingWriter: @unchecked Sendable {
     private var inputFrames: AVAudioFramePosition = 0
     private var unsyncedFrames: AVAudioFramePosition = 0
     private var peak: Float = 0
+    private var inputSilent = true
     private var meter = AudioLevelMeter()
     private var meterSumSquares = 0.0
     private var meterFrames = 0
@@ -482,7 +486,8 @@ final class RecordingWriter: @unchecked Sendable {
                     if let failure { throw failure }
                     try flushConverter()
                     guard frames > 0 else { throw AudioRecordingError.noAudio }
-                    return CapturedAudio(duration: Double(frames) / format.sampleRate, peak: peak)
+                    return CapturedAudio(duration: Double(frames) / format.sampleRate, peak: peak,
+                                         isDigitalSilence: peak == 0 && inputSilent)
                 }
                 // Quit waits on this continuation. Do not resume until the
                 // final checkpoint and close have actually finished.
@@ -529,6 +534,7 @@ final class RecordingWriter: @unchecked Sendable {
         guard remainingInputFrames > 0 else { return }
         input.frameLength = AVAudioFrameCount(min(AVAudioFramePosition(input.frameLength), remainingInputFrames))
         inputFrames += AVAudioFramePosition(input.frameLength)
+        if inputSilent { inputSilent = Self.isDigitalSilence(input) }
         let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * format.sampleRate / input.format.sampleRate)) + 256
         guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
             fail(AudioRecordingError.conversionUnavailable)
@@ -585,6 +591,19 @@ final class RecordingWriter: @unchecked Sendable {
                 unsyncedFrames = 0
             }
         } catch { fail(error) }
+    }
+
+    /// Checked per channel before any mixing: opposite-phase channels cancel
+    /// to an exactly silent mix while the original still holds real audio. A
+    /// buffer that cannot be inspected is never called silent.
+    private static func isDigitalSilence(_ buffer: AVAudioPCMBuffer) -> Bool {
+        guard let channels = buffer.floatChannelData else { return false }
+        let channelCount = Int(buffer.format.channelCount)
+        let interleaved = buffer.format.isInterleaved
+        let samples = Int(buffer.frameLength) * (interleaved ? channelCount : 1)
+        return (0..<(interleaved ? 1 : channelCount)).allSatisfy { channel in
+            UnsafeBufferPointer(start: channels[channel], count: samples).allSatisfy { $0 == 0 }
+        }
     }
 
     private func flushConverter() throws {
