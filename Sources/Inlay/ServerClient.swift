@@ -338,6 +338,7 @@ extension ServerClient {
                             onUpdate: @escaping @Sendable (GenerationRecord) async -> Void) async throws -> GenerationRecord {
         var request = try request(path: "v1/generations/\(id)/events")
         request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
+        request.setValue("br", forHTTPHeaderField: "Accept-Encoding")
         let (bytes, response) = try await eventsSession.bytes(for: request)
         defer { bytes.task.cancel() }
         try Self.validate(response)
