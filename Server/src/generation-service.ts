@@ -16,6 +16,7 @@ import type {
   GenerationPage,
   GenerationSummary,
   GenerationRecord,
+  PersonalDictionary,
   PreferencesSnapshot,
   ServerHealth,
   ServerPreferences,
@@ -273,17 +274,37 @@ export function preferencesValidationError(preferences: ServerPreferences) {
   return dictionaryValidationError(preferences.dictionary);
 }
 
+function requireDictionary(value: components["schemas"]["PersonalDictionary"]) {
+  const dictionary = decodePersonalDictionary(value);
+  if (dictionary.error !== undefined)
+    throw new ServiceError(400, "invalid_preferences", dictionary.error);
+  return dictionary.value;
+}
+
 function normalizePreferences(
   value: components["schemas"]["ServerPreferences"],
+  dictionary = requireDictionary(value.dictionary),
 ): ServerPreferences {
-  const dictionary = decodePersonalDictionary(value.dictionary);
-  if (dictionary.error) throw new ServiceError(400, "invalid_preferences", dictionary.error);
   return {
     ...value,
-    dictionary: dictionary.value!,
+    dictionary,
     proofreadingPrompt: value.proofreadingPrompt ?? defaultProofreadingPrompt,
     audioRetentionDays: value.audioRetentionDays ?? 90,
   };
+}
+
+// Recovered records may share a dictionary. Only their copies leave the service.
+function freezeArchivedDictionary(dictionary: PersonalDictionary) {
+  for (const list of dictionary.lists) {
+    for (const entry of list.entries) {
+      Object.freeze(entry.aliases);
+      Object.freeze(entry);
+    }
+    Object.freeze(list.entries);
+    Object.freeze(list);
+  }
+  Object.freeze(dictionary.lists);
+  Object.freeze(dictionary);
 }
 
 interface ServiceConfiguration {
@@ -500,6 +521,7 @@ export class GenerationService {
         );
       await atomicPrivateWrite(path, JSON.stringify(this.preferences));
     }
+    let lastDictionary: { json: string; value: PersonalDictionary } | undefined;
     const requeue: { id: string; createdAt: string }[] = [];
     let quarantined = 0;
     const names = (await readdir(generations)).filter(isUUID);
@@ -545,7 +567,16 @@ export class GenerationService {
           }
           throw error;
         }
-        record.settings.preferences = normalizePreferences(record.settings.preferences);
+        // Compare the full validated JSON, not the revision: imports and legacy
+        // records can differ even at the same revision. Keep only the last success.
+        const preferences = record.settings.preferences;
+        const json = JSON.stringify(preferences.dictionary);
+        if (lastDictionary?.json !== json) {
+          const value = requireDictionary(preferences.dictionary);
+          freezeArchivedDictionary(value);
+          lastDictionary = { json, value };
+        }
+        record.settings.preferences = normalizePreferences(preferences, lastDictionary.value);
         if (
           record.id.toUpperCase() !== id ||
           record.schemaVersion !== 1 ||
