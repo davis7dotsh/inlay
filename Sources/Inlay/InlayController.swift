@@ -313,6 +313,7 @@ final class InlayController: ObservableObject {
         hotkey.key = shortcut
         microphones.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
         preferences.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
+        preferences.$token.dropFirst().sink { [weak self] _ in self?.pendingResultTags.removeAll() }.store(in: &subscriptions)
         configuration.$configuration.removeDuplicates().sink { [weak self] in self?.applyConfiguration($0) }.store(in: &subscriptions)
         guard startServices else { return }
         outputMuter.restorePersistedMute()
@@ -461,7 +462,6 @@ final class InlayController: ObservableObject {
             return
         }
         connectionRevision += 1
-        pendingResultTags.removeAll()
         continuationAnchors.removeAll()
         // Other servers' pending receipts stay on disk until the user switches back.
         keepCancelledTake()
@@ -544,9 +544,8 @@ final class InlayController: ObservableObject {
             let response = try await connection.enroll(
                 device: DeviceIdentity(id: preferences.deviceID, name: preferences.deviceName))
             // A connection change mid-enroll must not store the old server's token under the new one.
-            guard endpoint == preferences.endpoint, preferences.replaceToken(response.token) else { return false }
-            pendingResultTags.removeAll()
-            return true
+            guard endpoint == preferences.endpoint else { return false }
+            return preferences.replaceToken(response.token)
         } catch { return false }
     }
 
@@ -1170,7 +1169,7 @@ final class InlayController: ObservableObject {
                 } else if record.delivery == nil, !record.finalText.isEmpty {
                     if let index = undeliveredResults.firstIndex(where: { $0.id == record.id }) {
                         // Keep the tag paired with what is shown if the server changed the record.
-                        if tag != nil, undeliveredResults[index] != record { undeliveredResults[index] = record }
+                        if undeliveredResults[index] != record { undeliveredResults[index] = record }
                     } else {
                         undeliveredResults.append(record)
                     }
