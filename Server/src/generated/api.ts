@@ -1054,7 +1054,10 @@ export interface operations {
   };
   getGeneration: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option. */
+        terminalOnly?: boolean;
+      };
       header?: never;
       path: {
         id: components["schemas"]["UUID"];
@@ -1071,6 +1074,13 @@ export interface operations {
         content: {
           "application/json": components["schemas"]["GenerationRecord"];
         };
+      };
+      /** @description No content. The generation is not terminal and terminalOnly=true was requested. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
       };
       default: components["responses"]["APIError"];
     };

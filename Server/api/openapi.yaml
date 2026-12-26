@@ -252,6 +252,8 @@ paths:
             "application/json":
               schema:
                 "$ref": "#/components/schemas/GenerationRecord"
+        "204":
+          description: "No content. The generation is not terminal and terminalOnly=true was requested."
         default:
           "$ref": "#/components/responses/APIError"
       parameters:
@@ -260,6 +262,11 @@ paths:
           required: true
           schema:
             "$ref": "#/components/schemas/UUID"
+        - name: "terminalOnly"
+          in: "query"
+          description: "Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option."
+          schema:
+            type: "boolean"
     delete:
       operationId: "deleteGeneration"
       responses:

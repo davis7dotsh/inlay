@@ -208,10 +208,12 @@ extension APIProtocol {
     /// - Remark: Generated from `#/paths//v1/generations/{id}/get(getGeneration)`.
     public func getGeneration(
         path: Operations.GetGeneration.Input.Path,
+        query: Operations.GetGeneration.Input.Query = .init(),
         headers: Operations.GetGeneration.Input.Headers = .init()
     ) async throws -> Operations.GetGeneration.Output {
         try await getGeneration(Operations.GetGeneration.Input(
             path: path,
+            query: query,
             headers: headers
         ))
     }

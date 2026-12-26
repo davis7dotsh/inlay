@@ -1706,6 +1706,21 @@ public enum Operations {
                 }
             }
             public var path: Operations.GetGeneration.Input.Path
+            /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/query`.
+            public struct Query: Sendable, Hashable {
+                /// Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option.
+                ///
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/query/terminalOnly`.
+                public var terminalOnly: Swift.Bool?
+                /// Creates a new `Query`.
+                ///
+                /// - Parameters:
+                ///   - terminalOnly: Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option.
+                public init(terminalOnly: Swift.Bool? = nil) {
+                    self.terminalOnly = terminalOnly
+                }
+            }
+            public var query: Operations.GetGeneration.Input.Query
             /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/header`.
             public struct Headers: Sendable, Hashable {
                 public var accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.GetGeneration.AcceptableContentType>]
@@ -1722,12 +1737,15 @@ public enum Operations {
             ///
             /// - Parameters:
             ///   - path:
+            ///   - query:
             ///   - headers:
             public init(
                 path: Operations.GetGeneration.Input.Path,
+                query: Operations.GetGeneration.Input.Query = .init(),
                 headers: Operations.GetGeneration.Input.Headers = .init()
             ) {
                 self.path = path
+                self.query = query
                 self.headers = headers
             }
         }
@@ -1778,6 +1796,41 @@ public enum Operations {
                     default:
                         try throwUnexpectedResponseStatus(
                             expectedStatus: "ok",
+                            response: self
+                        )
+                    }
+                }
+            }
+            public struct NoContent: Sendable, Hashable {
+                /// Creates a new `NoContent`.
+                public init() {}
+            }
+            /// No content. The generation is not terminal and terminalOnly=true was requested.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/get(getGeneration)/responses/204`.
+            ///
+            /// HTTP response code: `204 noContent`.
+            case noContent(Operations.GetGeneration.Output.NoContent)
+            /// No content. The generation is not terminal and terminalOnly=true was requested.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/get(getGeneration)/responses/204`.
+            ///
+            /// HTTP response code: `204 noContent`.
+            public static var noContent: Self {
+                .noContent(.init())
+            }
+            /// The associated value of the enum case if `self` is `.noContent`.
+            ///
+            /// - Throws: An error if `self` is not `.noContent`.
+            /// - SeeAlso: `.noContent`.
+            public var noContent: Operations.GetGeneration.Output.NoContent {
+                get throws {
+                    switch self {
+                    case let .noContent(response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "noContent",
                             response: self
                         )
                     }
