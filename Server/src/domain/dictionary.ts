@@ -78,7 +78,7 @@ export function dictionaryListValidationError(list: DictionaryList) {
   return list.entries.map(dictionaryEntryValidationError).find((error) => error !== undefined);
 }
 
-export function dictionaryValidationError(dictionary: PersonalDictionary) {
+function validateDictionary(dictionary: PersonalDictionary) {
   if (dictionary.lists.length > 32) return "The dictionary can contain up to 32 lists.";
   if (
     new Set(dictionary.lists.map((list) => list.id.normalize("NFC"))).size !==
@@ -105,7 +105,12 @@ export function dictionaryValidationError(dictionary: PersonalDictionary) {
       spellings.set(key, entry.term);
     }
   }
-  return undefined;
+  return { entries, spellings };
+}
+
+export function dictionaryValidationError(dictionary: PersonalDictionary) {
+  const result = validateDictionary(dictionary);
+  return typeof result === "string" ? result : undefined;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -166,15 +171,43 @@ function uniqueTerms(terms: string[]) {
   });
 }
 
-export function dictionaryVocabularyTerms(dictionary: PersonalDictionary) {
-  if (dictionaryValidationError(dictionary) !== undefined) return [];
-  const entries = dictionary.lists.flatMap((list) => list.entries);
-  return uniqueTerms(
+function prepareDictionary(dictionary: PersonalDictionary) {
+  const result = validateDictionary(dictionary);
+  const entries = typeof result === "string" ? [] : result.entries;
+  const replacements = typeof result === "string" ? undefined : result.spellings;
+  const terms = uniqueTerms(
     [
       ...entries.filter((entry) => entry.isPriority),
       ...entries.filter((entry) => !entry.isPriority),
     ].map((entry) => entry.term),
   );
+  let pattern: RegExp | undefined;
+  return {
+    terms,
+    apply(text: string, maximumOutputUTF8Bytes?: number) {
+      if (!text.length || !replacements?.size) return text;
+      pattern ??= replacementPattern(replacements);
+      return replaceText(replacements, pattern, text, maximumOutputUTF8Bytes);
+    },
+  };
+}
+
+export type PreparedDictionary = ReturnType<typeof prepareDictionary>;
+
+/** Keep one matcher per service. A revision alone can't identify a recovered take's
+ * dictionary. Share the matcher, but give each take its own terms for history.
+ */
+export function createDictionaryPreparer() {
+  let last: { key: string; prepared: PreparedDictionary } | undefined;
+  return (dictionary: PersonalDictionary) => {
+    const key = JSON.stringify(dictionary);
+    if (last?.key !== key) last = { key, prepared: prepareDictionary(dictionary) };
+    return { ...last.prepared, terms: last.prepared.terms.slice() };
+  };
+}
+
+export function dictionaryVocabularyTerms(dictionary: PersonalDictionary) {
+  return prepareDictionary(dictionary).terms;
 }
 
 export const vocabularyTerms = dictionaryVocabularyTerms;
@@ -189,19 +222,25 @@ export function applyDictionary(
   text: string,
   maximumOutputUTF8Bytes?: number,
 ) {
-  if (text.length === 0 || dictionaryValidationError(dictionary) !== undefined) return text;
-  const replacements = new Map<string, string>();
-  for (const entry of dictionary.lists.flatMap((list) => list.entries)) {
-    for (const spelling of [entry.term, ...entry.aliases])
-      replacements.set(dictionaryKey(spelling), entry.term);
-  }
-  if (replacements.size === 0) return text;
+  if (text.length === 0) return text;
+  return prepareDictionary(dictionary).apply(text, maximumOutputUTF8Bytes);
+}
+
+function replacementPattern(replacements: Map<string, string>) {
   const alternatives = [...replacements.keys()]
     .sort((left, right) => right.length - left.length || (left < right ? -1 : left > right ? 1 : 0))
     .map(escapePattern)
     .join("|");
   const word = "[\\p{L}\\p{M}\\p{N}\\p{Pc}\\u200C\\u200D]";
-  const pattern = new RegExp(`(?<!${word})(?:${alternatives})(?!${word})`, "gu");
+  return new RegExp(`(?<!${word})(?:${alternatives})(?!${word})`, "gu");
+}
+
+function replaceText(
+  replacements: Map<string, string>,
+  pattern: RegExp,
+  text: string,
+  maximumOutputUTF8Bytes?: number,
+) {
   const boundaries = new Map<number, number>([[0, 0]]);
   const foldedParts: string[] = [];
   let foldedLength = 0;

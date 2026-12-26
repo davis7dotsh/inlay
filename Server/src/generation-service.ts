@@ -33,7 +33,6 @@ import {
   MAXIMUM_PREFERENCES_BYTES,
   MAXIMUM_RECORDING_SECONDS,
 } from "./api.ts";
-import { decodePersonalDictionary } from "./domain/dictionary.ts";
 import { validateBody } from "./validation.ts";
 import type { InferenceBackend } from "./inference/native-inference.ts";
 import { InferenceError } from "./inference/inference-error.ts";
@@ -53,10 +52,11 @@ import {
 } from "./storage.ts";
 import { WisprFlowImports } from "./imports.ts";
 import {
-  applyDictionary,
+  createDictionaryPreparer,
+  decodePersonalDictionary,
   defaultDictionary,
   dictionaryValidationError,
-  dictionaryVocabularyTerms,
+  type PreparedDictionary,
 } from "./domain/dictionary.ts";
 import { cleanTranscript, removeEnglishHesitations } from "./domain/cleaner.ts";
 import { composeDictation } from "./domain/composition.ts";
@@ -370,6 +370,7 @@ export class GenerationService {
   private importQueue: Promise<unknown> = Promise.resolve();
   private subscribers = new Map<string, Set<Watcher>>();
   private readonly imports: WisprFlowImports;
+  private readonly prepareDictionary = createDictionaryPreparer();
   private devices!: DeviceStore;
   private constructor(
     private readonly configuration: ServiceConfiguration,
@@ -1748,14 +1749,15 @@ export class GenerationService {
           processingSeconds: speech.processingSeconds,
         };
         const cleaned = cleanTranscript(speech.text);
-        const transcript = applyDictionary(settings.dictionary, cleaned, MAXIMUM_TRANSCRIPT_BYTES);
+        const dictionary = this.prepareDictionary(settings.dictionary);
+        const transcript = dictionary.apply(cleaned, MAXIMUM_TRANSCRIPT_BYTES);
         const structured = formatSpokenList(transcript, previous?.list);
         record.formattingRejectionReason = structured.formattingRejectionReason;
         record.consumedListControls = structured.consumedControls;
-        return { record, settings, speech, cleaned, transcript, structured };
+        return { record, settings, dictionary, speech, cleaned, transcript, structured };
       });
       if (!speechResult) return;
-      const { settings, speech, cleaned, transcript, structured } = speechResult;
+      const { settings, dictionary, speech, cleaned, transcript, structured } = speechResult;
       const record = speechResult.record;
       await this.withStage("proof", async () => {
         if (settings.textCorrectionEnabled && structured.text) {
@@ -1773,6 +1775,7 @@ export class GenerationService {
         const processing = await this.proofread(
           structured.text,
           settings,
+          dictionary,
           cleaned !== transcript,
           speech.language === "auto" ? settings.language : speech.language,
           signal,
@@ -1781,7 +1784,7 @@ export class GenerationService {
         signal.throwIfAborted();
         record.textProcessing = processing;
         if (["applied", "unchanged", "rejected"].includes(processing.status)) {
-          const all = dictionaryVocabularyTerms(settings.dictionary),
+          const all = dictionary.terms,
             included = modelHints(all);
           record.proofreadingHints = {
             includedTerms: included,
@@ -1858,12 +1861,13 @@ export class GenerationService {
   private async proofread(
     source: string,
     settings: ServerPreferences,
+    dictionary: PreparedDictionary,
     dictionaryChanged: boolean,
     language: string,
     signal: AbortSignal,
   ) {
     const started = performance.now(),
-      terms = dictionaryVocabularyTerms(settings.dictionary);
+      terms = dictionary.terms;
     // Make hesitation cleanup the fallback too. Rejected proposals and helper
     // outages must not put pauses back into an otherwise usable transcript.
     const text =
@@ -1899,7 +1903,7 @@ export class GenerationService {
       }
       const lead = part.text.slice(0, part.text.length - part.text.trimStart().length);
       const tail = part.text.slice(part.text.trimEnd().length);
-      const result = await this.proofreadPart(core, settings, terms, language, signal);
+      const result = await this.proofreadPart(core, settings, dictionary, language, signal);
       results.push({
         ...result,
         offset: part.offset + lead.length,
@@ -1956,10 +1960,11 @@ export class GenerationService {
   private async proofreadPart(
     text: string,
     settings: ServerPreferences,
-    terms: string[],
+    dictionary: PreparedDictionary,
     language: string,
     signal: AbortSignal,
   ): Promise<Omit<ProofreadPart, "offset" | "text">> {
+    const { terms } = dictionary;
     try {
       const proof = await this.inference.correct(
         text,
@@ -1969,7 +1974,7 @@ export class GenerationService {
         signal,
       );
       signal.throwIfAborted();
-      const candidate = applyDictionary(settings.dictionary, proof.text.trim(), 24 * 1024);
+      const candidate = dictionary.apply(proof.text.trim(), 24 * 1024);
       // Review keeps the model's safe edits and reverts the rest, so one bad
       // word change no longer discards the whole cleanup.
       const review = await evaluateCorrectionInWorker(text, candidate, terms, signal);
