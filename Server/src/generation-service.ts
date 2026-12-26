@@ -64,6 +64,8 @@ import { evaluateCorrectionInWorker } from "./domain/correction-runtime.ts";
 import { modelHints, processingRecord, worthProofreading } from "./domain/correction.ts";
 
 const MAX_ACTIVE_GENERATIONS = 12;
+const PREFETCH_MIN_GENERATIONS = 256;
+const METADATA_READ_BATCH = 4; // At most four 4 MiB records per batch.
 const WAV_HEADER_BYTES = 44;
 // A client keeps its own copy of every take and resumes a stalled upload, so a
 // receiving session survives a long network outage before it is cancelled.
@@ -467,9 +469,10 @@ export class GenerationService {
   }
   private async initialize() {
     const data = resolve(this.configuration.dataDirectory);
+    const generations = join(data, "generations");
     await mkdir(dirname(data), { recursive: true, mode: 0o700 });
     await ensureDirectory(data);
-    await ensureDirectory(join(data, "generations"));
+    await ensureDirectory(generations);
     await this.imports.initialize();
     this.devices = await DeviceStore.open(data);
     const path = join(data, "preferences.json");
@@ -499,25 +502,41 @@ export class GenerationService {
     }
     const requeue: { id: string; createdAt: string }[] = [];
     let quarantined = 0;
-    for (const name of await readdir(join(data, "generations"))) {
-      if (!isUUID(name)) continue;
+    const names = (await readdir(generations)).filter(isUUID);
+    // A case migration can rename another entry. Only read ahead for distinct,
+    // already canonical paths, and recover each record in directory order.
+    const prefetch =
+      names.length >= PREFETCH_MIN_GENERATIONS &&
+      names.every((name) => name === name.toUpperCase()) &&
+      new Set(names).size === names.length;
+    const readMetadata = (id: string) =>
+      readRegularFile(join(this.directory(id), "metadata.json"), MAXIMUM_METADATA_BYTES);
+    let batch: PromiseSettledResult<Buffer>[] = [];
+    for (const [index, name] of names.entries()) {
+      if (prefetch && !batch.length)
+        batch = await Promise.allSettled(
+          names.slice(index, index + METADATA_READ_BATCH).map(async (candidate) => {
+            await requireRegularDirectory(join(generations, candidate));
+            return readMetadata(candidate);
+          }),
+        );
+      // Retry failed reads after the batch settles. A transient descriptor
+      // shortage must not quarantine an otherwise valid generation.
+      const read = batch.shift();
+      const prefetched = read?.status === "fulfilled" ? read.value : undefined;
       const id = name.toUpperCase();
       try {
-        await requireRegularDirectory(join(data, "generations", name));
-        // Swift UUID filenames are uppercase; normalize migrated lowercase dirs.
-        if (name !== id) await rename(join(data, "generations", name), this.directory(id));
+        if (prefetched === undefined) {
+          await requireRegularDirectory(join(generations, name));
+          // Swift UUID filenames are uppercase; normalize migrated lowercase dirs.
+          if (name !== id) await rename(join(generations, name), this.directory(id));
+        }
         let record: GenerationRecord;
         try {
+          const metadata = prefetched ?? (await readMetadata(id));
           record = validateBody(
             "GenerationRecord",
-            JSON.parse(
-              (
-                await readRegularFile(
-                  join(this.directory(id), "metadata.json"),
-                  MAXIMUM_METADATA_BYTES,
-                )
-              ).toString("utf8"),
-            ),
+            JSON.parse(metadata.toString("utf8")),
           ) as GenerationRecord;
         } catch (error) {
           if (error instanceof Error && "code" in error && error.code === "ENOENT") {
@@ -585,7 +604,7 @@ export class GenerationService {
         this.records.delete(id);
         try {
           let source = this.directory(id);
-          for (const candidate of [this.directory(id), join(data, "generations", name)])
+          for (const candidate of [this.directory(id), join(generations, name)])
             if (
               await access(candidate).then(
                 () => true,

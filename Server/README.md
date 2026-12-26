@@ -121,7 +121,7 @@ Pull-request CI is [`.github/workflows/server.yml`](../.github/workflows/server.
 
 For a tagged release, download the tarball from the GitHub Release; for a manual run, download the artifact from the workflow run and unzip it. Either way, check the `.sha256` file, then extract the tarball as in [Linux](#linux). Model weights stay outside the package.
 
-The archive lock uses Bun FFI to call libc `flock`, matching the reference Swift server. The lock is held for the server process lifetime. A running Swift server and Bun server must never share a data directory.
+The archive lock uses Bun FFI to call libc `flock`, matching the reference Swift server. The lock is held for the server process lifetime. A running Swift server and Bun server must never share a data directory. Stop the server before restoring a backup or replacing archive files. The lock excludes other Inlay servers, not external writers, and startup can read several records ahead of recovery.
 
 `INLAY_BUILD_JOBS` controls build concurrency. For another CPU/GPU host, use `INLAY_NATIVE=OFF` and set `INLAY_CUDA_ARCHITECTURES` for the destination GPU. CPU support is useful for portable builds; validate CUDA support, memory, and dictation latency on the selected host.
 
