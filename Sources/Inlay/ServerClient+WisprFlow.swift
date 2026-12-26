@@ -21,7 +21,7 @@ extension ServerClient {
         let body = try Self.encode(WisprFlowUnchangedRequest(requests: requests))
         guard body.count <= 262_144 else { throw ServerClientError.invalidResponse }
         let result: WisprFlowUnchangedResponse = try await json(
-            path: "v1/imports/wispr-flow/unchanged", method: "POST", body: body)
+            path: "v1/imports/wispr-flow/unchanged", method: "POST", body: body, requiredStatus: 200)
         var matches = Set<UUID>()
         for match in result.matches {
             guard let request = requests.first(where: { $0.sourceID == match.sourceID }),

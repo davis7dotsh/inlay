@@ -489,7 +489,20 @@ function completeSourceOnly(data: Buffer, request: WisprFlowImportRequest) {
     return false;
   return source.sources.every((row) => {
     if (!object(row.values) || row.omittedValuesSHA256 !== undefined) return false;
-    return Object.entries(row.values).every(([column, field]) => {
+    const fields = Object.entries(row.values);
+    if (!fields.length) return false;
+    // The envelope always identifies the session. Older v1 archives may lack
+    // the SQLite column, but a supplied row ID must agree with the envelope.
+    const entity = row.values.transcriptEntityId;
+    if (
+      entity !== undefined &&
+      (!object(entity) ||
+        entity.type !== "text" ||
+        typeof entity.value !== "string" ||
+        entity.value.toLowerCase() !== request.sourceID.toLowerCase())
+    )
+      return false;
+    return fields.every(([column, field]) => {
       if (
         !object(field) ||
         typeof field.type !== "string" ||
