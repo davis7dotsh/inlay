@@ -24,6 +24,62 @@ enum WisprFlowImportState {
     case failed(String)
 }
 
+struct WisprFlowPreparedImport {
+    let session: WisprFlowSourceSession
+    let request: WisprFlowImportRequest
+
+    init(_ session: WisprFlowSourceSession) throws {
+        self.session = session
+        let manifests = try session.artifacts.map {
+            try ServerClient.wisprFlowArtifactManifest(filename: $0.filename, url: $0.url)
+        }
+        request = WisprFlowImportRequest(sourceID: session.sourceID, createdAt: session.createdAt,
+                                         sourceStatus: session.sourceStatus, finalText: session.displayText,
+                                         rawText: session.rawText, durationSeconds: session.durationSeconds,
+                                         variantNames: session.availableVariants, artifacts: manifests,
+                                         unarchivedArtifacts: session.unarchivedArtifacts.isEmpty
+                                             ? nil : session.unarchivedArtifacts)
+    }
+}
+
+private func stopsWisprFlowImport(_ error: Error) -> Bool {
+    if error is URLError { return true }
+    guard case .rejected(let status, _, _) = error as? ServerClientError else { return false }
+    return status == 401 || status == 403
+}
+
+struct WisprFlowRepeatBatch {
+    private(set) var entries: [WisprFlowPreparedImport] = []
+    // Bound temporary files to 32 × 64 KiB, and leave room for JSON escaping.
+    private var textBudget = 32_768
+    var isFull: Bool { entries.count == 32 || textBudget == 0 }
+
+    mutating func append(_ entry: WisprFlowPreparedImport) -> Bool {
+        let request = entry.request
+        guard !isFull, entry.session.provenanceWarning == nil,
+              entry.session.unarchivedArtifacts.isEmpty, request.artifacts.count == 1,
+              let artifact = request.artifacts.first, artifact.filename == .sourceJSON,
+              artifact.byteCount <= 65_536 else { return false }
+        let bytes = request.finalText.utf8.count + request.rawText.utf8.count
+            + (request.sourceStatus?.utf8.count ?? 0) + request.variantNames.reduce(0) { $0 + $1.utf8.count }
+        guard bytes <= textBudget else { return false }
+        textBudget -= bytes
+        entries.append(entry)
+        return true
+    }
+
+    /// Unsupported or invalid replies disable probing for this import. A lost
+    /// connection or credential still stops the run at the first pending row.
+    func unchanged(using connection: ServerClient) async throws -> Set<UUID>? {
+        do { return try await connection.unchangedWisprFlowImports(entries.map(\.request)) }
+        catch {
+            try Task.checkCancellation()
+            if error is CancellationError || stopsWisprFlowImport(error) { throw error }
+            return nil
+        }
+    }
+}
+
 /// The snapshot worker is independent of the main actor. This gate lets quit
 /// wait for it and close a reader that has not yet reached the controller.
 private final class WisprFlowPreparationGate: @unchecked Sendable {
@@ -73,6 +129,7 @@ private final class WisprFlowPreparationGate: @unchecked Sendable {
 final class WisprFlowImportDriver: ObservableObject {
     @Published private(set) var state: WisprFlowImportState = .idle
     private var wisprFlowReader: WisprFlowSourceReader?
+    private var wisprFlowKnownIDs: Set<UUID> = []
     private var wisprFlowPrepareTask: Task<Void, Never>?
     private var wisprFlowPrepareGate: WisprFlowPreparationGate?
     private var wisprFlowPrepareRevision = 0
@@ -109,6 +166,7 @@ final class WisprFlowImportDriver: ObservableObject {
         wisprFlowActiveReaders.removeAll()
         wisprFlowReader?.close()
         wisprFlowReader = nil
+        wisprFlowKnownIDs = []
     }
 
     func prepareWisprFlowImport() {
@@ -151,13 +209,13 @@ final class WisprFlowImportDriver: ObservableObject {
                 guard gate.transfer(reader) else { return }
                 wisprFlowReader = reader
                 transferred = true
-                let knownCount: Int?
+                let known: Set<UUID>?
                 let destinationError: String?
                 do {
-                    knownCount = try await makeClient().knownWisprFlowSourceIDs(reader.sourceIDs).count
+                    known = try await makeClient().knownWisprFlowSourceIDs(reader.sourceIDs)
                     destinationError = nil
                 } catch {
-                    knownCount = nil
+                    known = nil
                     if let clientError = error as? ServerClientError,
                        case .rejected(let status, _, _) = clientError, status == 404 {
                         destinationError = "This server does not support Wispr Flow imports. Connect the new Inlay Dev server."
@@ -167,8 +225,8 @@ final class WisprFlowImportDriver: ObservableObject {
                 }
                 try Task.checkCancellation()
                 guard revision == wisprFlowPrepareRevision else { return }
-                state = .preview(reader.preview, knownCount: knownCount,
-                                               destinationError: destinationError)
+                wisprFlowKnownIDs = known ?? []
+                state = .preview(reader.preview, knownCount: known?.count, destinationError: destinationError)
             } catch is CancellationError {
             } catch {
                 guard revision == wisprFlowPrepareRevision, !Task.isCancelled else { return }
@@ -196,9 +254,11 @@ final class WisprFlowImportDriver: ObservableObject {
         // cleanup finish. A new preview may start immediately after cancellation.
         wisprFlowActiveReaders[revision] = reader
         wisprFlowReader = nil
+        let known = wisprFlowKnownIDs
+        wisprFlowKnownIDs = []
         state = .running(preview, counts)
         wisprFlowImportTask = Task { [weak self] in
-            await self?.runWisprFlowImport(reader: reader, preview: preview, connection: connection,
+            await self?.runWisprFlowImport(reader: reader, preview: preview, known: known, connection: connection,
                                            counts: counts, revision: revision)
         }
     }
@@ -230,36 +290,38 @@ final class WisprFlowImportDriver: ObservableObject {
     }
 
     private func runWisprFlowImport(reader: WisprFlowSourceReader, preview: WisprFlowImportPreview,
-                                    connection: ServerClient, counts initialCounts: WisprFlowImportCounts,
-                                    revision: Int) async {
+                                    known: Set<UUID>, connection: ServerClient,
+                                    counts initialCounts: WisprFlowImportCounts, revision: Int) async {
         var counts = initialCounts
         var cancelled = false
         var stoppedEarly = false
         var completionAttempted = false
-        for sourceID in reader.sourceIDs {
-            if Task.isCancelled { cancelled = true; break }
-            var materializedSession: WisprFlowSourceSession?
+        var canCheck = !known.isEmpty
+        var batch = WisprFlowRepeatBatch()
+
+        func advance(_ sourceID: UUID, error: Error? = nil) {
+            if Task.isCancelled || error is CancellationError { cancelled = true; return }
+            if let error {
+                counts.failed += 1
+                if counts.warning == nil {
+                    counts.warning = "Session \(sourceID.uuidString): \(error.localizedDescription)"
+                }
+                stoppedEarly = stopsWisprFlowImport(error)
+            }
+            counts.processed += 1
+            if revision == wisprFlowImportRevision { state = .running(preview, counts) }
+        }
+
+        func upload(_ entry: WisprFlowPreparedImport) async {
+            let session = entry.session
+            let sourceID = session.sourceID
             var activeTransferID: UUID?
+            var failure: Error?
             do {
-                let session = try await materializeWisprFlowSession(reader: reader, sourceID: sourceID,
-                                                                     revision: revision)
-                materializedSession = session
                 try Task.checkCancellation()
-                let manifests = try await Task.detached(priority: .utility) {
-                    try session.artifacts.map {
-                        try ServerClient.wisprFlowArtifactManifest(filename: $0.filename, url: $0.url)
-                    }
-                }.value
-                try Task.checkCancellation()
-                let input = WisprFlowImportRequest(sourceID: session.sourceID, createdAt: session.createdAt,
-                                                   sourceStatus: session.sourceStatus, finalText: session.displayText,
-                                                   rawText: session.rawText, durationSeconds: session.durationSeconds,
-                                                   variantNames: session.availableVariants, artifacts: manifests,
-                                                   unarchivedArtifacts: session.unarchivedArtifacts.isEmpty
-                                                       ? nil : session.unarchivedArtifacts)
-                let transfer = try await connection.beginWisprFlowImport(input)
+                let transfer = try await connection.beginWisprFlowImport(entry.request)
                 activeTransferID = transfer.id
-                for (artifact, manifest) in zip(session.artifacts, manifests) {
+                for (artifact, manifest) in zip(session.artifacts, entry.request.artifacts) {
                     try Task.checkCancellation()
                     let receipt = try await connection.uploadWisprFlowArtifact(artifact.url, filename: artifact.filename,
                                                                                contentType: artifact.contentType, to: transfer.id)
@@ -291,39 +353,80 @@ final class WisprFlowImportDriver: ObservableObject {
                         if !warnings.isEmpty { counts.unarchivedWarning = warnings.joined(separator: "\n") }
                     }
                 }
-            } catch is CancellationError {
-                cancelled = true
-            } catch {
-                if Task.isCancelled {
-                    cancelled = true
-                } else {
-                    counts.failed += 1
-                    if counts.warning == nil {
-                        counts.warning = "Session \(sourceID.uuidString): \(error.localizedDescription)"
-                    }
-                    if error is URLError { stoppedEarly = true }
-                    if let clientError = error as? ServerClientError,
-                       case .rejected(let status, _, _) = clientError, [401, 403].contains(status) {
-                        stoppedEarly = true
-                    }
-                }
-            }
+            } catch { failure = error }
             if let activeTransferID {
                 Task.detached(priority: .utility) {
                     try? await connection.cancelWisprFlowImport(activeTransferID)
                 }
+            }
+            advance(sourceID, error: failure)
+        }
+
+        func flush() async {
+            guard let first = batch.entries.first else { return }
+            if Task.isCancelled { cancelled = true; return }
+            let pending = batch
+            batch = WisprFlowRepeatBatch()
+            let matches: Set<UUID>
+            do {
+                let verified = try await pending.unchanged(using: connection)
+                canCheck = verified != nil
+                matches = verified ?? []
+            } catch {
+                advance(first.session.sourceID, error: error)
+                return
+            }
+            for entry in pending.entries {
+                if Task.isCancelled || cancelled || stoppedEarly { break }
+                if matches.contains(entry.session.sourceID) {
+                    counts.skipped += 1
+                    advance(entry.session.sourceID)
+                } else {
+                    await upload(entry)
+                }
+            }
+            // Do not queue unbounded cleanup work on a fast rerun.
+            await Task.detached(priority: .utility) {
+                for entry in pending.entries { reader.discardArtifacts(for: entry.session) }
+            }.value
+        }
+
+        for sourceID in reader.sourceIDs {
+            if Task.isCancelled || cancelled || stoppedEarly { break }
+            // Preview IDs are only a hint. Check the materialized request on
+            // this connection, and stage every miss in the original order.
+            let candidate = canCheck && known.contains(sourceID) && !reader.hasMedia(for: sourceID)
+            if !candidate || batch.isFull { await flush() }
+            if Task.isCancelled || cancelled || stoppedEarly { break }
+            var materializedSession: WisprFlowSourceSession?
+            do {
+                let session = try await materializeWisprFlowSession(reader: reader, sourceID: sourceID,
+                                                                     revision: revision)
+                materializedSession = session
+                try Task.checkCancellation()
+                let entry = try await Task.detached(priority: .utility) {
+                    try WisprFlowPreparedImport(session)
+                }.value
+                try Task.checkCancellation()
+                if candidate && canCheck && batch.append(entry) { continue }
+                if !batch.entries.isEmpty {
+                    await flush()
+                    if Task.isCancelled || cancelled || stoppedEarly { break }
+                    if candidate && canCheck && batch.append(entry) { continue }
+                }
+                await upload(entry)
+            } catch {
+                await flush()
+                if !stoppedEarly && !cancelled { advance(sourceID, error: error) }
             }
             if let materializedSession {
                 Task.detached(priority: .utility) {
                     reader.discardArtifacts(for: materializedSession)
                 }
             }
-            if Task.isCancelled { cancelled = true }
-            if cancelled { break }
-            counts.processed += 1
-            if revision == wisprFlowImportRevision { state = .running(preview, counts) }
-            if stoppedEarly { break }
         }
+        if !Task.isCancelled && !cancelled && !stoppedEarly { await flush() }
+        cancelled = cancelled || Task.isCancelled
         if !cancelled, !stoppedEarly, preview.dictionaryCount > 0 {
             do {
                 let dictionary = try await Task.detached(priority: .utility) {
@@ -365,6 +468,7 @@ final class WisprFlowImportDriver: ObservableObject {
     }
 
     private func retireWisprFlowReader() {
+        wisprFlowKnownIDs = []
         guard let reader = wisprFlowReader else { return }
         wisprFlowReader = nil
         Task.detached(priority: .utility) { reader.close() }

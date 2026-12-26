@@ -83,11 +83,15 @@ struct ServerClient: Sendable {
     }
 
     func json<Response: APIWireModel>(path: String, method: String = "GET", body: Data? = nil,
-                                      query: [URLQueryItem] = [], timeout: TimeInterval? = nil) async throws -> Response {
+                                      query: [URLQueryItem] = [], timeout: TimeInterval? = nil,
+                                      requiredStatus: Int? = nil) async throws -> Response {
         var request = try request(path: path, method: method, body: body, query: query)
         if let timeout { request.timeoutInterval = timeout }
         let (data, response) = try await session.data(for: request)
         try Self.validate(response, data: data)
+        if let requiredStatus, (response as? HTTPURLResponse)?.statusCode != requiredStatus {
+            throw ServerClientError.invalidResponse
+        }
         guard data.count <= 16 * 1_024 * 1_024 else { throw ServerClientError.invalidResponse }
         do { return try InlayAPI.decodeWire(Response.self, from: data) }
         catch { throw ServerClientError.invalidResponse }

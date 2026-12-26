@@ -10,6 +10,8 @@ import type {
   WisprFlowImportRequest,
   WisprFlowImportResult,
   WisprFlowKnownIDsRequest,
+  WisprFlowUnchangedRequest,
+  WisprFlowUnchangedResponse,
 } from "./api.ts";
 import { MAXIMUM_ARTIFACT_BYTES, MAXIMUM_METADATA_BYTES } from "./api.ts";
 import { ServiceError } from "./errors.ts";
@@ -362,6 +364,168 @@ function recordingConflict(
   return sourceBytes(document);
 }
 
+function validateImportRequest(request: WisprFlowImportRequest) {
+  const createdAt = Date.parse(request.createdAt) / 1000;
+  if (!(createdAt > 0 && createdAt < 4_102_444_800))
+    throw new ServiceError(
+      400,
+      "invalid_source_date",
+      "The source date is outside the supported range.",
+    );
+  const optionalLabel = (label: string | undefined, limit: number) =>
+    label === undefined || (Buffer.byteLength(label) <= limit && !/[\0\n]/.test(label));
+  if (
+    Buffer.byteLength(request.finalText) > 65_536 ||
+    Buffer.byteLength(request.rawText) > 65_536 ||
+    !optionalLabel(request.sourceStatus, 128) ||
+    request.variantNames.length > 32 ||
+    request.variantNames.some((name) => !optionalLabel(name, 64)) ||
+    (request.durationSeconds !== undefined &&
+      (!Number.isFinite(request.durationSeconds) ||
+        request.durationSeconds < 0 ||
+        request.durationSeconds > 86_400))
+  ) {
+    throw new ServiceError(
+      400,
+      "invalid_source_metadata",
+      "The source metadata exceeds its limits or contains invalid values.",
+    );
+  }
+  const names = request.artifacts.map((manifest) => manifest.filename);
+  const validManifest = (manifest: WisprFlowArtifactManifest) =>
+    positiveInteger(manifest.byteCount) &&
+    validSHA256(manifest.sha256) &&
+    artifactNames.includes(manifest.filename);
+  if (
+    names.length < 1 ||
+    names.length > 4 ||
+    new Set(names).size !== names.length ||
+    !names.includes("source.json") ||
+    names.includes("built-in-audio.bin") ||
+    request.artifacts.some(
+      (manifest) => !validManifest(manifest) || manifest.byteCount > MAXIMUM_ARTIFACT_BYTES,
+    ) ||
+    (request.unarchivedArtifacts ?? []).some(
+      (manifest) => manifest.filename === "source.json" || !validManifest(manifest),
+    )
+  ) {
+    throw new ServiceError(
+      400,
+      "invalid_artifact_manifest",
+      "Supply one valid manifest per allowlisted artifact, including source.json.",
+    );
+  }
+}
+
+function validateSourceJSON(data: Buffer, request: WisprFlowImportRequest) {
+  const source = sourceDocument(data);
+  if (
+    source.schemaVersion !== 1 ||
+    source.provider !== "wispr-flow" ||
+    typeof source.sourceID !== "string" ||
+    source.sourceID.toLowerCase() !== request.sourceID.toLowerCase() ||
+    !Array.isArray(source.sources)
+  ) {
+    throw new ServiceError(
+      400,
+      "invalid_source_json",
+      "The source artifact must describe this Wispr Flow session.",
+    );
+  }
+  const omissions = sourceOmissions(source);
+  const recorded = new Set(
+    omissions.map((item) => `${item.filename}:${item.byteCount}:${item.sha256}`),
+  );
+  const partial = sourceProvenanceIsPartial(source);
+  if (
+    (request.unarchivedArtifacts ?? []).some(
+      (item) => !recorded.has(`${item.filename}:${item.byteCount}:${item.sha256}`),
+    )
+  )
+    throw new ServiceError(
+      400,
+      "invalid_source_json",
+      "Every omitted media digest must be recorded in source.json.",
+    );
+  return { source, omissions, partial };
+}
+
+// Staged reruns can leave omitted text/metadata unchanged. A read-only match
+// requires equality even for empty fields and the order of the variants.
+function sameImport(record: GenerationRecord, request: WisprFlowImportRequest, exact = false) {
+  const source = record.importedSource;
+  if (!source) return false;
+  const sameArtifacts = request.artifacts.every((item) =>
+    item.filename === "source.json"
+      ? source.sourceSHA256 === item.sha256
+      : source.artifactSHA256[item.filename] === item.sha256 ||
+        (source.artifactSHA256[item.filename] !== undefined &&
+          source.unarchivedArtifactSHA256?.[item.filename] === item.sha256),
+  );
+  const variants = new Set(source.variantNames);
+  const sameMetadata =
+    ((!exact && !request.finalText) || record.finalText === request.finalText) &&
+    ((!exact && !request.rawText) || record.rawText === request.rawText) &&
+    ((!exact && request.sourceStatus === undefined) ||
+      source.sourceStatus === request.sourceStatus) &&
+    ((!exact && request.durationSeconds === undefined) ||
+      source.durationSeconds === request.durationSeconds) &&
+    (exact
+      ? request.variantNames.length === source.variantNames.length &&
+        request.variantNames.every((name, i) => name === source.variantNames[i])
+      : request.variantNames.every((name) => variants.has(name)));
+  return sameArtifacts && sameMetadata;
+}
+
+// Match the complete SQLite value shapes emitted by WisprFlowSourceReader.
+// Unknown or lossy encodings must go through normal staging, not the shortcut.
+function completeSourceValue(column: string, field: JSONValue) {
+  if (!object(field)) return false;
+  const keys = Object.keys(field).length;
+  if (field.type === "null") return keys === 1;
+  if (field.type === "integer") return keys === 2 && Number.isSafeInteger(field.value);
+  if (field.type === "real") return keys === 2 && Number.isFinite(field.value);
+  if (field.type !== "text" && field.type !== "blob") return false;
+  // Even empty media has a size and digest instead of an inline value.
+  if (Object.hasOwn(mediaColumns, column))
+    return keys === 3 && field.byteCount === 0 && field.sha256 === sha256("");
+  if (field.type === "text" && typeof field.value === "string") return keys === 2;
+  return (
+    (field.type === "blob" ? keys === 2 : keys === 3 && field.encoding === "raw-bytes") &&
+    typeof field.base64 === "string" &&
+    Buffer.from(field.base64, "base64").toString("base64") === field.base64
+  );
+}
+
+function completeSourceOnly(data: Buffer, request: WisprFlowImportRequest) {
+  const { source, omissions, partial } = validateSourceJSON(data, request);
+  if (
+    partial ||
+    omissions.length ||
+    source.archiveConflicts !== undefined ||
+    !objectArray(source.sources) ||
+    !source.sources.length
+  )
+    return false;
+  return source.sources.every((row) => {
+    if (!object(row.values) || row.omittedValuesSHA256 !== undefined) return false;
+    const fields = Object.entries(row.values);
+    if (!fields.length) return false;
+    // The envelope always identifies the session. Older v1 archives may lack
+    // the SQLite column, but a supplied row ID must agree with the envelope.
+    const entity = row.values.transcriptEntityId;
+    if (
+      entity !== undefined &&
+      (!object(entity) ||
+        entity.type !== "text" ||
+        typeof entity.value !== "string" ||
+        entity.value.toLowerCase() !== request.sourceID.toLowerCase())
+    )
+      return false;
+    return fields.every(([column, field]) => completeSourceValue(column, field));
+  });
+}
+
 type ImportContext = {
   dataDirectory: string;
   getPreferences(): PreferencesSnapshot;
@@ -484,60 +648,75 @@ export class WisprFlowImports {
     return { knownSourceIDs: request.sourceIDs.filter((id) => this.index.has(id.toLowerCase())) };
   }
 
+  async unchangedWisprFlowImports(
+    batch: WisprFlowUnchangedRequest,
+  ): Promise<WisprFlowUnchangedResponse> {
+    const ids = new Set(batch.requests.map((request) => request.sourceID.toLowerCase()));
+    if (ids.size !== batch.requests.length)
+      throw new ServiceError(400, "duplicate_source_id", "Supply each source ID only once.");
+    const matches: WisprFlowUnchangedResponse["matches"] = [];
+    for (const request of batch.requests) {
+      validateImportRequest(request);
+      const key = request.sourceID.toLowerCase(),
+        id = this.index.get(key);
+      const artifact = request.artifacts[0]!;
+      if (
+        !id ||
+        request.artifacts.length !== 1 ||
+        artifact.filename !== "source.json" ||
+        artifact.byteCount > 65_536 ||
+        request.unarchivedArtifacts?.length
+      )
+        continue;
+      const matched = await this.context
+        .withGenerationLock(id, async () => {
+          // Deletion holds the generation lock, not the import queue. Never use
+          // a preview, a stale index entry, or the last submitted digest alone.
+          if (this.index.get(key) !== id) return false;
+          const record = this.context.getRecord(id),
+            source = record.importedSource;
+          if (
+            !source ||
+            source.provider !== "wispr-flow" ||
+            source.sourceID.toLowerCase() !== key ||
+            record.requestID.toLowerCase() !== key ||
+            record.status !== "completed" ||
+            record.mode !== "dictation" ||
+            record.createdAt !== request.createdAt ||
+            record.inferenceAudio ||
+            record.originalAudio ||
+            source.artifactNames.length !== 1 ||
+            source.artifactNames[0] !== "source.json" ||
+            Object.keys(source.artifactSHA256).length !== 1 ||
+            source.artifactSHA256["source.json"] !== artifact.sha256 ||
+            !source.unarchivedArtifactSHA256 ||
+            Object.keys(source.unarchivedArtifactSHA256).length ||
+            !sameImport(record, request, true)
+          )
+            return false;
+          const directory = this.directory(id);
+          const metadata = await readRegularFile(join(directory, "metadata.json"), 262_144);
+          if (!metadata.equals(Buffer.from(JSON.stringify(record)))) return false;
+          const transcript = await readRegularFile(join(directory, "transcript.txt"), 65_536);
+          if (!transcript.equals(Buffer.from(record.finalText))) return false;
+          const data = await readRegularFile(join(directory, "source.json"), artifact.byteCount);
+          return (
+            data.length === artifact.byteCount &&
+            sha256(data) === artifact.sha256 &&
+            completeSourceOnly(data, request)
+          );
+        })
+        .catch(() => false); // Unreadable or unverified archives must take the normal staging path.
+      if (matched) matches.push({ sourceID: request.sourceID, artifact });
+    }
+    return { matches };
+  }
+
   async beginWisprFlowImport(request: WisprFlowImportRequest) {
     await this.expireImportStages();
     if (this.stages.size >= 16)
       throw new ServiceError(429, "import_limit", "Too many imports are staged.");
-    const createdAt = Date.parse(request.createdAt) / 1000;
-    if (!(createdAt > 0 && createdAt < 4_102_444_800))
-      throw new ServiceError(
-        400,
-        "invalid_source_date",
-        "The source date is outside the supported range.",
-      );
-    const optionalLabel = (label: string | undefined, limit: number) =>
-      label === undefined || (Buffer.byteLength(label) <= limit && !/[\0\n]/.test(label));
-    if (
-      Buffer.byteLength(request.finalText) > 65_536 ||
-      Buffer.byteLength(request.rawText) > 65_536 ||
-      !optionalLabel(request.sourceStatus, 128) ||
-      request.variantNames.length > 32 ||
-      request.variantNames.some((name) => !optionalLabel(name, 64)) ||
-      (request.durationSeconds !== undefined &&
-        (!Number.isFinite(request.durationSeconds) ||
-          request.durationSeconds < 0 ||
-          request.durationSeconds > 86_400))
-    ) {
-      throw new ServiceError(
-        400,
-        "invalid_source_metadata",
-        "The source metadata exceeds its limits or contains invalid values.",
-      );
-    }
-    const names = request.artifacts.map((manifest) => manifest.filename);
-    const validManifest = (manifest: WisprFlowArtifactManifest) =>
-      positiveInteger(manifest.byteCount) &&
-      validSHA256(manifest.sha256) &&
-      artifactNames.includes(manifest.filename);
-    if (
-      names.length < 1 ||
-      names.length > 4 ||
-      new Set(names).size !== names.length ||
-      !names.includes("source.json") ||
-      names.includes("built-in-audio.bin") ||
-      request.artifacts.some(
-        (manifest) => !validManifest(manifest) || manifest.byteCount > MAXIMUM_ARTIFACT_BYTES,
-      ) ||
-      (request.unarchivedArtifacts ?? []).some(
-        (manifest) => manifest.filename === "source.json" || !validManifest(manifest),
-      )
-    ) {
-      throw new ServiceError(
-        400,
-        "invalid_artifact_manifest",
-        "Supply one valid manifest per allowlisted artifact, including source.json.",
-      );
-    }
+    validateImportRequest(request);
     await this.context.requireDiskSpace();
     const id = randomUUID().toUpperCase(),
       directory = join(this.stagingRoot, id);
@@ -570,36 +749,7 @@ export class WisprFlowImports {
       );
     switch (filename) {
       case "source.json": {
-        const source = sourceDocument(data);
-        if (
-          source.schemaVersion !== 1 ||
-          source.provider !== "wispr-flow" ||
-          typeof source.sourceID !== "string" ||
-          source.sourceID.toLowerCase() !== stage.request.sourceID.toLowerCase() ||
-          !Array.isArray(source.sources)
-        ) {
-          throw new ServiceError(
-            400,
-            "invalid_source_json",
-            "The source artifact must describe this Wispr Flow session.",
-          );
-        }
-        const recorded = new Set(
-          sourceOmissions(source).map(
-            (item) => `${item.filename}:${item.byteCount}:${item.sha256}`,
-          ),
-        );
-        sourceProvenanceIsPartial(source);
-        if (
-          (stage.request.unarchivedArtifacts ?? []).some(
-            (item) => !recorded.has(`${item.filename}:${item.byteCount}:${item.sha256}`),
-          )
-        )
-          throw new ServiceError(
-            400,
-            "invalid_source_json",
-            "Every omitted media digest must be recorded in source.json.",
-          );
+        validateSourceJSON(data, stage.request);
         break;
       }
       case "opus.json":
@@ -696,28 +846,13 @@ export class WisprFlowImports {
             source.artifactSHA256[item.filename] !== undefined &&
             source.artifactSHA256[item.filename] !== item.sha256,
         );
-        const sameArtifacts = request.artifacts.every((item) =>
-          item.filename === "source.json"
-            ? source.sourceSHA256 === item.sha256
-            : source.artifactSHA256[item.filename] === item.sha256 ||
-              (source.artifactSHA256[item.filename] !== undefined &&
-                source.unarchivedArtifactSHA256?.[item.filename] === item.sha256),
-        );
-        const variants = new Set(source.variantNames);
-        const sameMetadata =
-          (!request.finalText || record.finalText === request.finalText) &&
-          (!request.rawText || record.rawText === request.rawText) &&
-          (request.sourceStatus === undefined || source.sourceStatus === request.sourceStatus) &&
-          (request.durationSeconds === undefined ||
-            source.durationSeconds === request.durationSeconds) &&
-          request.variantNames.every((name) => variants.has(name));
         const earlierDirectory = this.directory(existingID);
         await requireRegularDirectory(earlierDirectory);
         const oldSource = await readRegularFile(
           join(earlierDirectory, "source.json"),
           MAXIMUM_ARTIFACT_BYTES,
         );
-        if (sameArtifacts && sameMetadata) {
+        if (sameImport(record, request)) {
           const partial = sourceProvenanceIsPartial(sourceDocument(oldSource));
           await rm(stage.directory, { recursive: true });
           this.stages.delete(id.toUpperCase());

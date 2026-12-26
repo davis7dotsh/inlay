@@ -522,6 +522,25 @@ paths:
             schema:
               "$ref": "#/components/schemas/WisprFlowKnownIDsRequest"
         x-maximumBytes: 262144
+  "/v1/imports/wispr-flow/unchanged":
+    post:
+      operationId: "unchangedWisprFlowImports"
+      responses:
+        "200":
+          description: "Verified unchanged, complete source-only sessions. No staging or archive writes."
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/WisprFlowUnchangedResponse"
+        default:
+          "$ref": "#/components/responses/APIError"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/WisprFlowUnchangedRequest"
+        x-maximumBytes: 262144
   "/v1/imports/wispr-flow":
     post:
       operationId: "beginWisprFlowImport"
@@ -1369,6 +1388,38 @@ components:
             "$ref": "#/components/schemas/UUID"
       required:
         - "knownSourceIDs"
+    WisprFlowUnchangedRequest:
+      type: "object"
+      additionalProperties: false
+      properties:
+        requests:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/WisprFlowImportRequest"
+          minItems: 1
+          maxItems: 32
+      required:
+        - "requests"
+    WisprFlowUnchangedResponse:
+      type: "object"
+      additionalProperties: false
+      properties:
+        matches:
+          type: "array"
+          items:
+            type: "object"
+            additionalProperties: false
+            properties:
+              sourceID:
+                "$ref": "#/components/schemas/UUID"
+              artifact:
+                "$ref": "#/components/schemas/WisprFlowArtifactManifest"
+            required:
+              - "sourceID"
+              - "artifact"
+          maxItems: 32
+      required:
+        - "matches"
     WisprFlowDictionaryArchiveReceipt:
       type: "object"
       additionalProperties: false

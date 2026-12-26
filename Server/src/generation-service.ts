@@ -24,6 +24,7 @@ import type {
   WisprFlowArtifactName,
   WisprFlowImportRequest,
   WisprFlowKnownIDsRequest,
+  WisprFlowUnchangedRequest,
 } from "./api.ts";
 import type { components } from "./generated/api.ts";
 import {
@@ -1599,6 +1600,13 @@ export class GenerationService {
   }
   knownWisprFlowIDs(request: WisprFlowKnownIDsRequest) {
     return this.withImportQueue(() => this.imports.knownWisprFlowIDs(request));
+  }
+  unchangedWisprFlowImports(request: WisprFlowUnchangedRequest) {
+    return this.withImportQueue(() => {
+      if (this.stopping)
+        throw new ServiceError(503, "server_stopping", "The server is shutting down.");
+      return this.imports.unchangedWisprFlowImports(request);
+    });
   }
   beginWisprFlowImport(request: WisprFlowImportRequest) {
     return this.withImportQueue(() => {
