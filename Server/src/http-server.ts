@@ -210,8 +210,15 @@ export function createHTTPServer(service: GenerationService) {
       return service.history(limit, request.query.before, request.query.source);
     },
   );
-  app.get<{ Params: IDParams }>("/v1/generations/:id", (request) =>
-    service.get(identifier(request.params.id)),
+  app.get<{ Params: IDParams; Querystring: { terminalOnly?: string } }>(
+    "/v1/generations/:id",
+    async (request, reply) => {
+      const record = await service.get(
+        identifier(request.params.id),
+        request.query.terminalOnly === "true",
+      );
+      return record ?? reply.code(204).send();
+    },
   );
   app.post<{
     Params: IDParams & { kind: string };

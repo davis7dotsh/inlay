@@ -157,8 +157,14 @@ internal sealed class InlayApi
         var start = Stopwatch.GetTimestamp();
         while (Stopwatch.GetElapsedTime(start) < TimeSpan.FromMinutes(15))
         {
-            var record = await RetryAsync(() => GenerationAsync(id, ct), ct).ConfigureAwait(false);
-            if (record.IsTerminal) return record;
+            // Older v4 servers ignore terminalOnly and still return a full record while processing.
+            var record = await RetryAsync(() => SendAsync<GenerationRecord?>(HttpMethod.Get,
+                PathFor(id) + "?terminalOnly=true", null, ct, onNoContent: static () => null), ct).ConfigureAwait(false);
+            if (record is not null)
+            {
+                if (record.Id != id || record.Device.Id != Device.Id) throw InvalidResponse();
+                if (record.IsTerminal) return record;
+            }
             await Task.Delay(Stopwatch.GetElapsedTime(start).TotalSeconds < 5 ? 150 : 750, ct).ConfigureAwait(false);
         }
         throw new TimeoutException("This recording is still processing. Check shared history for the result.");
@@ -189,7 +195,7 @@ internal sealed class InlayApi
     private static InvalidDataException InvalidResponse() => new("The server returned an invalid response.");
     private sealed record ErrorBody(string Code, string Message);
 
-    private async Task<T> SendAsync<T>(HttpMethod method, string path, HttpContent? body, CancellationToken ct)
+    private async Task<T> SendAsync<T>(HttpMethod method, string path, HttpContent? body, CancellationToken ct, Func<T>? onNoContent = null)
     {
         using var request = new HttpRequestMessage(method, new Uri(root, path)) { Content = body };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -204,6 +210,8 @@ internal sealed class InlayApi
             var message = error?.Message ?? $"The server rejected the request (HTTP {(int)response.StatusCode}).";
             throw new ApiException(response.StatusCode, error?.Code ?? "", message[..Math.Min(message.Length, 1000)]);
         }
+        if (onNoContent is not null && response.StatusCode == HttpStatusCode.NoContent && data.Length == 0)
+            return onNoContent();
         try { return JsonSerializer.Deserialize<T>(data, Json) ?? throw InvalidResponse(); }
         catch (JsonException) { throw InvalidResponse(); }
     }

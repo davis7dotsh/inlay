@@ -1214,8 +1214,9 @@ export class GenerationService {
       return copy(record);
     });
   }
-  async get(id: string) {
+  async get(id: string, terminalOnly = false) {
     // Synchronous read-copy: do not add an await without re-queueing.
+    if (terminalOnly && !terminal(this.stored(id))) return;
     return this.getInternal(id);
   }
   private historyIDs(source?: HistorySource) {
