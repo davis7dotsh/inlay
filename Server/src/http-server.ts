@@ -306,10 +306,16 @@ export function createHTTPServer(service: GenerationService) {
     reply.type("application/x-ndjson").header("Vary", "Accept-Encoding");
     if (!acceptsBrotli(request.headers["accept-encoding"])) return reply.send(source);
     // Keep the dictionary across records, but never wait for another event to flush a line.
-    const compressed = createBrotliCompress({
-      flush: constants.BROTLI_OPERATION_FLUSH,
-      params: { [constants.BROTLI_PARAM_QUALITY]: 3, [constants.BROTLI_PARAM_LGWIN]: 20 },
-    });
+    let compressed: ReturnType<typeof createBrotliCompress>;
+    try {
+      compressed = createBrotliCompress({
+        flush: constants.BROTLI_OPERATION_FLUSH,
+        params: { [constants.BROTLI_PARAM_QUALITY]: 3, [constants.BROTLI_PARAM_LGWIN]: 20 },
+      });
+    } catch {
+      // The watcher is already registered. Let the identity stream consume and release it.
+      return reply.send(source);
+    }
     const body = pipeline(source, compressed, (error) => {
       // A failed stream must not look like a clean end of the response.
       if (error && !reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.destroy();
