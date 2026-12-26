@@ -1,13 +1,12 @@
 import Ajv2020 from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
-import { parse } from "yaml";
 import specification from "../api/openapi.yaml" with { type: "text" };
 import type { components } from "./generated/api.ts";
 import { ServiceError } from "./errors.ts";
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-const document: unknown = parse(specification);
+const document = Bun.YAML.parse(specification);
 if (
   !isObject(document) ||
   !isObject(document.components) ||
