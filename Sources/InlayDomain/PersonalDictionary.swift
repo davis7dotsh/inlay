@@ -30,6 +30,7 @@ public struct DictionaryEntry: Codable, Equatable, Sendable, Identifiable {
         guard DictionaryValidation.validText(id, limit: 128) else { return "Each dictionary word needs a nonempty id of at most 128 characters." }
         guard DictionaryValidation.validText(term, limit: 128) else { return "Dictionary words must be single-line, nonempty text of at most 128 characters, without surrounding whitespace." }
         guard aliases.count <= 8 else { return "Each dictionary word can have up to 8 corrections." }
+        guard !aliases.isEmpty else { return nil }
         var seen = Set([DictionaryValidation.key(term)])
         for alias in aliases {
             guard DictionaryValidation.validText(alias, limit: 128) else { return "Corrections must be single-line, nonempty text of at most 128 characters, without surrounding whitespace." }
@@ -59,17 +60,22 @@ public struct DictionaryList: Codable, Equatable, Sendable, Identifiable {
         self.init(id: try values.decode(String.self, forKey: .id),
                   name: try values.decode(String.self, forKey: .name),
                   entries: values.contains(.entries) ? try values.decode([DictionaryEntry].self, forKey: .entries) : [])
-        if let error = validationError {
+        // DictionaryEntry.init(from:) already validated each decoded entry.
+        if let error = validationError(checkingEachEntry: false) {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: error))
         }
     }
 
     public var validationError: String? {
+        validationError(checkingEachEntry: true)
+    }
+
+    private func validationError(checkingEachEntry: Bool) -> String? {
         guard DictionaryValidation.validText(id, limit: 128) else { return "Each dictionary list needs a nonempty id of at most 128 characters." }
         guard DictionaryValidation.validText(name, limit: 80) else { return "Dictionary list names must be single-line, nonempty text of at most 80 characters, without surrounding whitespace." }
         guard entries.count <= PersonalDictionary.maximumEntries else { return "The dictionary can contain up to \(PersonalDictionary.maximumEntries) words in total." }
         guard Set(entries.map(\.id)).count == entries.count else { return "Dictionary word ids must be unique." }
-        return entries.lazy.compactMap(\.validationError).first
+        return checkingEachEntry ? entries.lazy.compactMap(\.validationError).first : nil
     }
 }
 
@@ -95,15 +101,20 @@ public struct PersonalDictionary: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(lists: try values.decode([DictionaryList].self, forKey: .lists))
-        if let error = validationError {
+        // DictionaryList.init(from:) already validated each list and its entries.
+        if let error = validationError(checkingEachList: false) {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: error))
         }
     }
 
     public var validationError: String? {
+        validationError(checkingEachList: true)
+    }
+
+    private func validationError(checkingEachList: Bool) -> String? {
         guard lists.count <= 32 else { return "The dictionary can contain up to 32 lists." }
         guard Set(lists.map(\.id)).count == lists.count else { return "Dictionary list ids must be unique." }
-        if let error = lists.lazy.compactMap(\.validationError).first { return error }
+        if checkingEachList, let error = lists.lazy.compactMap(\.validationError).first { return error }
         let entries = lists.flatMap(\.entries)
         guard entries.count <= Self.maximumEntries else { return "The dictionary can contain up to \(Self.maximumEntries) words in total." }
         guard Set(entries.map(\.id)).count == entries.count else { return "Dictionary word ids must be unique across all lists." }
@@ -123,14 +134,17 @@ public struct PersonalDictionary: Codable, Equatable, Sendable {
 }
 
 private enum DictionaryValidation {
+    private static let prohibitedCharacters = CharacterSet.controlCharacters.union(.newlines)
+    private static let foldingLocale = Locale(identifier: "en_US_POSIX")
+
     static func validText(_ text: String, limit: Int) -> Bool {
         !text.isEmpty && text.count <= limit
             && text == text.trimmingCharacters(in: .whitespacesAndNewlines)
-            && text.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+            && text.rangeOfCharacter(from: prohibitedCharacters) == nil
     }
 
     static func key(_ text: String) -> String {
-        text.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        text.folding(options: .caseInsensitive, locale: foldingLocale)
             .precomposedStringWithCanonicalMapping
     }
 }
