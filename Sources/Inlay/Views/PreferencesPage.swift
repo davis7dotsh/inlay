@@ -312,15 +312,24 @@ private struct DevicePreferencesForm: View {
     }
 }
 
+// Validate on writes, including nested bindings, not on every controller update.
+// An equality check could miss changes to the UTF-8 length of equivalent text.
+private struct ServerPreferencesDraft {
+    var value = ServerPreferences() {
+        didSet { validationError = value.validationError }
+    }
+    private(set) var validationError: String?
+}
+
 struct ServerPreferencesPage: View {
     @ObservedObject var controller: InlayController
-    @State private var draft = ServerPreferences()
+    @State private var draft = ServerPreferencesDraft()
     @State private var base: PreferencesSnapshot?
     @State private var expandedLists = Set<String>()
     @State private var confirmingPurgeOriginal = false
     @State private var confirmingPurgeAll = false
 
-    private var dirty: Bool { base.map { draft != $0.preferences } ?? false }
+    private var dirty: Bool { base.map { draft.value != $0.preferences } ?? false }
     private var changedRemotely: Bool {
         guard let base, let latest = controller.sharedPreferences else { return false }
         return dirty && base.revision != latest.revision
@@ -338,6 +347,7 @@ struct ServerPreferencesPage: View {
     ]
 
     var body: some View {
+        let validationError = draft.validationError
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 ServerConnectionStatus(controller: controller)
@@ -346,10 +356,10 @@ struct ServerPreferencesPage: View {
                     .disabled(!dirty)
                 Button("Save shared preferences") {
                     controller.errorMessage = nil
-                    controller.updateSharedPreferences(draft, expectedRevision: base?.revision)
+                    controller.updateSharedPreferences(draft.value, expectedRevision: base?.revision)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!available || !dirty || changedRemotely || draft.validationError != nil || controller.isSavingPreferences)
+                .disabled(!available || !dirty || changedRemotely || validationError != nil || controller.isSavingPreferences)
                 .accessibilityIdentifier("preferences.save-shared")
             }
             .frame(height: 34)
@@ -362,7 +372,7 @@ struct ServerPreferencesPage: View {
                     ? "Cannot load shared preferences while the server is unavailable."
                     : changedRemotely
                         ? "Shared preferences changed on another device. Reload to continue."
-                        : (draft.validationError ?? controller.errorMessage))
+                        : (validationError ?? controller.errorMessage))
                 Button("Reload") { loadLatest() }
                     .opacity(changedRemotely ? 1 : 0)
                     .disabled(!changedRemotely)
@@ -380,23 +390,23 @@ struct ServerPreferencesPage: View {
                     } header: { Text("Server models").textCase(nil) }
                 }
                 Section {
-                    Picker("Proofreading language", selection: $draft.language) {
+                    Picker("Proofreading language", selection: $draft.value.language) {
                         ForEach(languages, id: \.1) { name, code in Text(name).tag(code) }
                     }
                     Text("Parakeet recognizes 25 European languages automatically. Use Automatic for other proofreading languages.")
                         .font(.caption).foregroundStyle(InlayPalette.muted)
-                    Toggle("Proofread with Qwen", isOn: $draft.textCorrectionEnabled)
+                    Toggle("Proofread with Qwen", isOn: $draft.value.textCorrectionEnabled)
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("Cleanup instructions")
                             Spacer()
                             Button("Reset to default") {
-                                draft.proofreadingPrompt = ServerPreferences.defaultProofreadingPrompt
+                                draft.value.proofreadingPrompt = ServerPreferences.defaultProofreadingPrompt
                             }
-                            .disabled(draft.proofreadingPrompt == ServerPreferences.defaultProofreadingPrompt)
+                            .disabled(draft.value.proofreadingPrompt == ServerPreferences.defaultProofreadingPrompt)
                             .accessibilityIdentifier("preferences.reset-cleanup-prompt")
                         }
-                        TextEditor(text: $draft.proofreadingPrompt)
+                        TextEditor(text: $draft.value.proofreadingPrompt)
                             .font(.body)
                             .scrollContentBackground(.hidden)
                             .padding(7)
@@ -410,9 +420,9 @@ struct ServerPreferencesPage: View {
                 .disabled(!available)
 
                 Section {
-                    Toggle("Keep original microphone audio", isOn: $draft.keepOriginalAudio)
+                    Toggle("Keep original microphone audio", isOn: $draft.value.keepOriginalAudio)
                         .accessibilityIdentifier("preferences.keep-original")
-                    Picker("Keep audio", selection: $draft.audioRetentionDays) {
+                    Picker("Keep audio", selection: $draft.value.audioRetentionDays) {
                         Text("7 days").tag(7)
                         Text("30 days").tag(30)
                         Text("90 days").tag(90)
@@ -465,14 +475,14 @@ struct ServerPreferencesPage: View {
             Task { await controller.refreshStorageUsage() }
         }
         .onChange(of: controller.sharedPreferences) { old, latest in
-            if base == nil || !dirty || latest?.preferences == draft {
+            if base == nil || !dirty || latest?.preferences == draft.value {
                 loadLatest()
             }
         }
     }
 
     @ViewBuilder private var dictionaryEditor: some View {
-        ForEach($draft.dictionary.lists) { $list in
+        ForEach($draft.value.dictionary.lists) { $list in
             DisclosureGroup(isExpanded: Binding(
                 get: { expandedLists.contains(list.id) },
                 set: { if $0 { expandedLists.insert(list.id) } else { expandedLists.remove(list.id) } }
@@ -514,7 +524,7 @@ struct ServerPreferencesPage: View {
                     Button("Add word") { list.entries.append(DictionaryEntry(term: "")) }
                     Spacer()
                     Button("Remove list", role: .destructive) {
-                        draft.dictionary.lists.removeAll { $0.id == list.id }
+                        draft.value.dictionary.lists.removeAll { $0.id == list.id }
                     }
                 }
                 .padding(.top, 8)
@@ -528,7 +538,7 @@ struct ServerPreferencesPage: View {
         }
         Button("Add list") {
             let list = DictionaryList(name: "New list")
-            draft.dictionary.lists.append(list)
+            draft.value.dictionary.lists.append(list)
             expandedLists.insert(list.id)
         }
     }
@@ -551,7 +561,7 @@ struct ServerPreferencesPage: View {
     private func loadLatest() {
         guard let snapshot = controller.sharedPreferences else { return }
         base = snapshot
-        draft = snapshot.preferences
+        draft.value = snapshot.preferences
     }
 }
 
