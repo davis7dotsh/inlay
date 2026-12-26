@@ -248,10 +248,24 @@ paths:
       responses:
         "200":
           description: "Success"
+          headers:
+            ETag:
+              description: "Opaque validator for an eligible pending result, only on opt-in."
+              schema:
+                type: "string"
           content:
             "application/json":
               schema:
                 "$ref": "#/components/schemas/GenerationRecord"
+        "204":
+          description: "No content. The generation is not terminal and terminalOnly=true was requested."
+        "304":
+          description: "Unchanged pending result. No body."
+          headers:
+            ETag:
+              required: true
+              schema:
+                type: "string"
         default:
           "$ref": "#/components/responses/APIError"
       parameters:
@@ -260,6 +274,21 @@ paths:
           required: true
           schema:
             "$ref": "#/components/schemas/UUID"
+        - name: "terminalOnly"
+          in: "query"
+          description: "Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option."
+          schema:
+            type: "boolean"
+        - name: "Inlay-Revalidate"
+          in: "header"
+          description: "Use pending to opt in to revalidation of a copy-only result."
+          schema:
+            type: "string"
+        - name: "If-None-Match"
+          in: "header"
+          description: "One exact ETag from an already displayed, validated result on this connection."
+          schema:
+            type: "string"
     delete:
       operationId: "deleteGeneration"
       responses:
@@ -403,11 +432,13 @@ paths:
       operationId: "recordDelivery"
       responses:
         "200":
-          description: "Success"
+          description: "Delivery recorded or already matched. Returns the full generation by default."
           content:
             "application/json":
               schema:
                 "$ref": "#/components/schemas/GenerationRecord"
+        "204":
+          description: "Delivery recorded or already matched. No body when ackOnly is true."
         default:
           "$ref": "#/components/responses/APIError"
       requestBody:
@@ -423,6 +454,11 @@ paths:
           required: true
           schema:
             "$ref": "#/components/schemas/UUID"
+        - name: "ackOnly"
+          in: "query"
+          description: "Request a bodyless acknowledgement. Older servers may still return the full generation."
+          schema:
+            type: "boolean"
   "/v1/generations/{id}/audio":
     delete:
       operationId: "deleteGenerationAudio"
@@ -525,6 +561,25 @@ paths:
           "application/json":
             schema:
               "$ref": "#/components/schemas/WisprFlowKnownIDsRequest"
+        x-maximumBytes: 262144
+  "/v1/imports/wispr-flow/unchanged":
+    post:
+      operationId: "unchangedWisprFlowImports"
+      responses:
+        "200":
+          description: "Verified unchanged, complete source-only sessions. No staging or archive writes."
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/WisprFlowUnchangedResponse"
+        default:
+          "$ref": "#/components/responses/APIError"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/WisprFlowUnchangedRequest"
         x-maximumBytes: 262144
   "/v1/imports/wispr-flow":
     post:
@@ -1400,6 +1455,38 @@ components:
             "$ref": "#/components/schemas/UUID"
       required:
         - "knownSourceIDs"
+    WisprFlowUnchangedRequest:
+      type: "object"
+      additionalProperties: false
+      properties:
+        requests:
+          type: "array"
+          items:
+            "$ref": "#/components/schemas/WisprFlowImportRequest"
+          minItems: 1
+          maxItems: 32
+      required:
+        - "requests"
+    WisprFlowUnchangedResponse:
+      type: "object"
+      additionalProperties: false
+      properties:
+        matches:
+          type: "array"
+          items:
+            type: "object"
+            additionalProperties: false
+            properties:
+              sourceID:
+                "$ref": "#/components/schemas/UUID"
+              artifact:
+                "$ref": "#/components/schemas/WisprFlowArtifactManifest"
+            required:
+              - "sourceID"
+              - "artifact"
+          maxItems: 32
+      required:
+        - "matches"
     WisprFlowDictionaryArchiveReceipt:
       type: "object"
       additionalProperties: false

@@ -1,5 +1,7 @@
-import { Readable } from "node:stream";
+import { pipeline, Readable } from "node:stream";
+import { constants, createBrotliCompress } from "node:zlib";
 import Fastify, { type FastifyRequest } from "fastify";
+import { createHmac, randomBytes } from "node:crypto";
 import {
   MAXIMUM_ARTIFACT_BYTES,
   MAXIMUM_CHUNK_BYTES,
@@ -45,9 +47,27 @@ const artifactName = (value: string) => {
   return value as WisprFlowArtifactName;
 };
 
+// Only an explicit br offer opts in. An explicit refusal wins even across repeated fields.
+function acceptsBrotli(header = "") {
+  let br = 0;
+  let identity = 0;
+  for (const entry of header.toLowerCase().split(",")) {
+    const match = /^(br|identity)(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/.exec(
+      entry.trim(),
+    );
+    if (!match) continue;
+    const quality = Number(match[2] ?? 1);
+    if (match[1] === "identity") identity = Math.max(identity, quality);
+    else if (quality === 0) return false;
+    else br = Math.max(br, quality);
+  }
+  return br > 0 && br >= identity;
+}
+
 type IDParams = { id: string };
 export function createHTTPServer(service: GenerationService) {
   const actors = new WeakMap<FastifyRequest, RequestActor>();
+  const pendingResultKey = randomBytes(32);
   // Blunts online guessing of a human-chosen admin token; device tokens are
   // 256-bit random. In-memory only: a restart resets the window.
   const authFailures = new Map<string, { count: number; windowStartedAt: number }>();
@@ -211,8 +231,34 @@ export function createHTTPServer(service: GenerationService) {
       return service.history(limit, request.query.before, request.query.source);
     },
   );
-  app.get<{ Params: IDParams }>("/v1/generations/:id", (request) =>
-    service.get(identifier(request.params.id)),
+  app.get<{ Params: IDParams; Querystring: { terminalOnly?: string } }>(
+    "/v1/generations/:id",
+    async (request, reply) => {
+      const record = await service.get(
+        identifier(request.params.id),
+        request.query.terminalOnly === "true",
+      );
+      if (!record) return reply.code(204).send();
+      if (
+        request.method !== "GET" ||
+        request.headers["inlay-revalidate"] !== "pending" ||
+        record.status !== "completed" ||
+        record.mode !== "dictation" ||
+        record.importedSource ||
+        record.delivery ||
+        !record.finalText ||
+        record.device.id !== deviceIDOf(request)
+      )
+        return record;
+
+      // Audio retention can change the body without changing updatedAt. Sign the
+      // exact response (including device and generation IDs), not a public hash.
+      const body = JSON.stringify(record);
+      const tag = `"inlay-${createHmac("sha256", pendingResultKey).update(body).digest("hex")}"`;
+      reply.header("ETag", tag);
+      if (request.headers["if-none-match"] === tag) return reply.code(304).send();
+      return reply.type("application/json; charset=utf-8").send(body);
+    },
   );
   app.post<{
     Params: IDParams & { kind: string };
@@ -276,12 +322,17 @@ export function createHTTPServer(service: GenerationService) {
   app.post<{ Params: IDParams }>("/v1/generations/:id/reprocess", async (request, reply) =>
     reply.code(202).send(await service.reprocess(identifier(request.params.id))),
   );
-  app.post<{ Params: IDParams }>("/v1/generations/:id/delivery", (request) =>
-    service.recordDelivery(
-      identifier(request.params.id),
-      validateBody("DeliveryReceipt", request.body),
-      deviceIDOf(request),
-    ),
+  app.post<{ Params: IDParams; Querystring: { ackOnly?: string } }>(
+    "/v1/generations/:id/delivery",
+    async (request, reply) => {
+      const record = await service.recordDelivery(
+        identifier(request.params.id),
+        validateBody("DeliveryReceipt", request.body),
+        deviceIDOf(request),
+      );
+      if (request.query.ackOnly === "true") return reply.code(204).send();
+      return record;
+    },
   );
   app.delete<{ Params: IDParams }>("/v1/generations/:id/audio", async (request, reply) => {
     await service.deleteAudio(identifier(request.params.id));
@@ -302,7 +353,24 @@ export function createHTTPServer(service: GenerationService) {
     reply.raw.once("close", () => {
       source.destroy();
     });
-    return reply.type("application/x-ndjson").send(source);
+    reply.type("application/x-ndjson").header("Vary", "Accept-Encoding");
+    if (!acceptsBrotli(request.headers["accept-encoding"])) return reply.send(source);
+    // Keep the dictionary across records, but never wait for another event to flush a line.
+    let compressed: ReturnType<typeof createBrotliCompress>;
+    try {
+      compressed = createBrotliCompress({
+        flush: constants.BROTLI_OPERATION_FLUSH,
+        params: { [constants.BROTLI_PARAM_QUALITY]: 3, [constants.BROTLI_PARAM_LGWIN]: 20 },
+      });
+    } catch {
+      // The watcher is already registered. Let the identity stream consume and release it.
+      return reply.send(source);
+    }
+    const body = pipeline(source, compressed, (error) => {
+      // A failed stream must not look like a clean end of the response.
+      if (error && !reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.destroy();
+    });
+    return reply.header("Content-Encoding", "br").send(body);
   });
   app.get<{ Params: IDParams & { filename: string } }>(
     "/v1/generations/:id/artifacts/:filename",
@@ -325,6 +393,9 @@ export function createHTTPServer(service: GenerationService) {
 
   app.post("/v1/imports/wispr-flow/known", (request) =>
     service.knownWisprFlowIDs(validateBody("WisprFlowKnownIDsRequest", request.body)),
+  );
+  app.post("/v1/imports/wispr-flow/unchanged", (request) =>
+    service.unchangedWisprFlowImports(validateBody("WisprFlowUnchangedRequest", request.body)),
   );
   app.post("/v1/imports/wispr-flow", async (request, reply) =>
     reply

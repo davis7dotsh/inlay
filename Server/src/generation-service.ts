@@ -24,6 +24,7 @@ import type {
   WisprFlowArtifactName,
   WisprFlowImportRequest,
   WisprFlowKnownIDsRequest,
+  WisprFlowUnchangedRequest,
 } from "./api.ts";
 import type { components } from "./generated/api.ts";
 import {
@@ -293,7 +294,7 @@ function normalizePreferences(
   };
 }
 
-// Recovered records may share a dictionary. Only their copies leave the service.
+// Only validated, service-owned dictionaries can be shared. Copies still leave the service.
 function freezeArchivedDictionary(dictionary: PersonalDictionary) {
   for (const list of dictionary.lists) {
     for (const entry of list.entries) {
@@ -305,6 +306,25 @@ function freezeArchivedDictionary(dictionary: PersonalDictionary) {
   }
   Object.freeze(dictionary.lists);
   Object.freeze(dictionary);
+}
+
+function sameDictionary(left: PersonalDictionary, right: PersonalDictionary) {
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
+}
+
+function copyForArchive(record: GenerationRecord, candidate: PersonalDictionary) {
+  const { settings } = record;
+  const { preferences } = settings;
+  // A take can outlive a preference change. Never substitute by revision alone.
+  if (!Object.isFrozen(candidate) || !sameDictionary(candidate, preferences.dictionary))
+    return copy(record);
+  // Clone everything else without copying the dictionary or mutating the caller's record.
+  const snapshot = copy<GenerationRecord>({
+    ...record,
+    settings: { ...settings, preferences: { ...preferences, dictionary: { lists: [] } } },
+  });
+  snapshot.settings.preferences.dictionary = candidate;
+  return snapshot;
 }
 
 interface ServiceConfiguration {
@@ -522,6 +542,7 @@ export class GenerationService {
         );
       await atomicPrivateWrite(path, JSON.stringify(this.preferences));
     }
+    freezeArchivedDictionary(this.preferences.preferences.dictionary);
     let lastDictionary: { json: string; value: PersonalDictionary } | undefined;
     const requeue: { id: string; createdAt: string }[] = [];
     let quarantined = 0;
@@ -856,6 +877,13 @@ export class GenerationService {
       const normalized = normalizePreferences(update.preferences);
       const error = preferencesValidationError(normalized);
       if (error) throw new ServiceError(400, "invalid_preferences", error);
+      const current = this.preferences.preferences.dictionary;
+      if (sameDictionary(current, normalized.dictionary)) normalized.dictionary = current;
+      else {
+        // Decoding can borrow aliases from the request. Freeze only a private copy.
+        normalized.dictionary = copy(normalized.dictionary);
+        freezeArchivedDictionary(normalized.dictionary);
+      }
       const next = { revision: this.preferences.revision + 1, preferences: normalized };
       const data = JSON.stringify(next);
       if (Buffer.byteLength(data) > MAXIMUM_PREFERENCES_BYTES)
@@ -1214,8 +1242,9 @@ export class GenerationService {
       return copy(record);
     });
   }
-  async get(id: string) {
+  async get(id: string, terminalOnly = false) {
     // Synchronous read-copy: do not add an await without re-queueing.
+    if (terminalOnly && !terminal(this.stored(id))) return;
     return this.getInternal(id);
   }
   private historyIDs(source?: HistorySource) {
@@ -1598,6 +1627,13 @@ export class GenerationService {
   }
   knownWisprFlowIDs(request: WisprFlowKnownIDsRequest) {
     return this.withImportQueue(() => this.imports.knownWisprFlowIDs(request));
+  }
+  unchangedWisprFlowImports(request: WisprFlowUnchangedRequest) {
+    return this.withImportQueue(() => {
+      if (this.stopping)
+        throw new ServiceError(503, "server_stopping", "The server is shutting down.");
+      return this.imports.unchangedWisprFlowImports(request);
+    });
   }
   beginWisprFlowImport(request: WisprFlowImportRequest) {
     return this.withImportQueue(() => {
@@ -2043,7 +2079,8 @@ export class GenerationService {
   private publish(record: GenerationRecord) {
     const id = record.id.toUpperCase();
     const previous = this.records.get(id);
-    this.records.set(id, copy(record));
+    const candidate = (previous?.settings ?? this.preferences).preferences.dictionary;
+    this.records.set(id, copyForArchive(record, candidate));
     if (
       !previous ||
       previous.createdAt !== record.createdAt ||

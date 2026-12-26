@@ -110,6 +110,7 @@ final class InlayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func windowWillClose(_ notification: Notification) {
         if (notification.object as? NSWindow) === mainWindow {
+            controller.isMainWindowOpen = false
             NSApp.setActivationPolicy(.accessory)
         }
     }
@@ -143,6 +144,7 @@ final class InlayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         mainWindow?.makeKeyAndOrderFront(nil)
+        controller.isMainWindowOpen = true
         controller.refreshPermissions()
     }
 

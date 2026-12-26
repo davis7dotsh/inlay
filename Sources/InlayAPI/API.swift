@@ -315,6 +315,19 @@ public struct WisprFlowKnownIDsResponse: Codable, Sendable {
     public init(knownSourceIDs: [UUID]) { self.knownSourceIDs = knownSourceIDs }
 }
 
+public struct WisprFlowUnchangedRequest: Codable, Sendable {
+    public var requests: [WisprFlowImportRequest]
+    public init(requests: [WisprFlowImportRequest]) { self.requests = requests }
+}
+
+public struct WisprFlowUnchangedResponse: Codable, Sendable {
+    public struct Match: Codable, Sendable {
+        public var sourceID: UUID
+        public var artifact: WisprFlowArtifactManifest
+    }
+    public var matches: [Match]
+}
+
 public struct WisprFlowDictionaryArchiveReceipt: Codable, Sendable {
     public var byteCount: Int
     public var sha256: String

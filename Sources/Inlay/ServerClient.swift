@@ -83,21 +83,31 @@ struct ServerClient: Sendable {
     }
 
     func json<Response: APIWireModel>(path: String, method: String = "GET", body: Data? = nil,
-                                      query: [URLQueryItem] = []) async throws -> Response {
-        let (data, _) = try await jsonResponse(request(path: path, method: method, body: body, query: query))
-        do { return try InlayAPI.decodeWire(Response.self, from: data) }
-        catch { throw ServerClientError.invalidResponse }
+                                      query: [URLQueryItem] = [], requiredStatus: Int? = nil) async throws -> Response {
+        let (data, http) = try await jsonResponse(request(path: path, method: method, body: body, query: query))
+        if let requiredStatus, http.statusCode != requiredStatus { throw ServerClientError.invalidResponse }
+        return try Self.decodeJSON(data)
     }
 
     private func jsonResponse(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await session.data(for: request)
-        let http = try Self.validate(response, data: data)
-        guard data.count <= 16 * 1_024 * 1_024 else { throw ServerClientError.invalidResponse }
-        return (data, http)
+        return (data, try Self.validateJSON(response, data: data))
     }
 
-    func send(path: String, method: String, body: Data? = nil) async throws {
-        let (data, response) = try await session.data(for: request(path: path, method: method, body: body))
+    private static func validateJSON(_ response: URLResponse, data: Data) throws -> HTTPURLResponse {
+        let http = try validate(response, data: data)
+        guard data.count <= 16 * 1_024 * 1_024 else { throw ServerClientError.invalidResponse }
+        return http
+    }
+
+    private static func decodeJSON<Response: APIWireModel>(_ data: Data) throws -> Response {
+        do { return try InlayAPI.decodeWire(Response.self, from: data) }
+        catch { throw ServerClientError.invalidResponse }
+    }
+
+    func send(path: String, method: String, body: Data? = nil, query: [URLQueryItem] = []) async throws {
+        let request = try request(path: path, method: method, body: body, query: query)
+        let (data, response) = try await session.data(for: request)
         try Self.validate(response, data: data)
     }
 
@@ -182,6 +192,28 @@ extension ServerClient {
         guard record.id == id else { throw ServerClientError.invalidResponse }
         return record
     }
+
+    /// Only a matching, bodyless 304 may stand in for the result already on screen.
+    func pendingGeneration(_ id: UUID, matching previous: String?) async throws -> (record: GenerationRecord, validator: String?)? {
+        var request = try request(path: "v1/generations/\(id)")
+        request.setValue("pending", forHTTPHeaderField: "Inlay-Revalidate")
+        if let previous { request.setValue(previous, forHTTPHeaderField: "If-None-Match") }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ServerClientError.invalidResponse }
+        let tag = http.value(forHTTPHeaderField: "ETag")
+        if http.statusCode == 304 {
+            if let previous, tag == previous, data.isEmpty { return nil }
+            return (try await generation(id), nil)
+        }
+        _ = try Self.validateJSON(http, data: data)
+        let record: GenerationRecord = try Self.decodeJSON(data)
+        guard record.id == id else { throw ServerClientError.invalidResponse }
+        guard http.statusCode == 200, let tag, tag.wholeMatch(of: #/"inlay-[0-9a-f]{64}"/#) != nil else {
+            return (record, nil)
+        }
+        return (record, tag)
+    }
+
     func create(_ value: CreateGenerationRequest) async throws -> GenerationRecord {
         // A released hold can cancel startup while the server is accepting this
         // request. Keep its response alive so the caller can cancel the returned
@@ -249,7 +281,9 @@ extension ServerClient {
         try await send(path: "v1/generations/\(id)/audio", method: "DELETE")
     }
     func delivery(_ id: UUID, receipt: DeliveryReceipt) async throws {
-        try await send(path: "v1/generations/\(id)/delivery", method: "POST", body: Self.encode(receipt))
+        // Older servers ignore ackOnly and still return the record. Both responses need only status validation.
+        try await send(path: "v1/generations/\(id)/delivery", method: "POST", body: Self.encode(receipt),
+                       query: [URLQueryItem(name: "ackOnly", value: "true")])
     }
 
     func audio(_ id: UUID, kind: AudioKind) async throws -> URL {
@@ -311,15 +345,20 @@ extension ServerClient {
 
     func events(_ id: UUID, onUpdate: @escaping @Sendable (GenerationRecord) async -> Void) async throws -> GenerationRecord {
         var recoveryFailures = 0
+        var preferBrotli = true
         // Long takes can queue behind each other; a timeout here is not a failure.
         let deadline = ContinuousClock.now.advanced(by: .seconds(3_600))
         while true {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw ServerClientError.processingTimedOut }
-            do { return try await readEvents(id, deadline: deadline, onUpdate: onUpdate) }
+            do { return try await readEvents(id, deadline: deadline, preferBrotli: preferBrotli, onUpdate: onUpdate) }
             catch {
                 try Task.checkCancellation()
-                guard Self.isTransient(error) else { throw error }
+                if preferBrotli, let failure = error as? URLError,
+                   [.cannotDecodeContentData, .cannotDecodeRawData].contains(failure.code) {
+                    // Recover from a damaged compressed stream once, without retrying malformed records.
+                    preferBrotli = false
+                } else if !Self.isTransient(error) { throw error }
             }
             // A queue can outlive URLSession's request/resource timeout. Read
             // the durable record before reconnecting; a completed result must
@@ -357,10 +396,11 @@ extension ServerClient {
         return false
     }
 
-    private func readEvents(_ id: UUID, deadline: ContinuousClock.Instant,
+    private func readEvents(_ id: UUID, deadline: ContinuousClock.Instant, preferBrotli: Bool,
                             onUpdate: @escaping @Sendable (GenerationRecord) async -> Void) async throws -> GenerationRecord {
         var request = try request(path: "v1/generations/\(id)/events")
         request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
+        request.setValue(preferBrotli ? "br" : "identity", forHTTPHeaderField: "Accept-Encoding")
         let (bytes, response) = try await eventsSession.bytes(for: request)
         defer { bytes.task.cancel() }
         try Self.validate(response)
