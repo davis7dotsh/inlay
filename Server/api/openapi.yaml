@@ -248,12 +248,24 @@ paths:
       responses:
         "200":
           description: "Success"
+          headers:
+            ETag:
+              description: "Opaque validator for an eligible pending result, only on opt-in."
+              schema:
+                type: "string"
           content:
             "application/json":
               schema:
                 "$ref": "#/components/schemas/GenerationRecord"
         "204":
           description: "No content. The generation is not terminal and terminalOnly=true was requested."
+        "304":
+          description: "Unchanged pending result. No body."
+          headers:
+            ETag:
+              required: true
+              schema:
+                type: "string"
         default:
           "$ref": "#/components/responses/APIError"
       parameters:
@@ -267,6 +279,16 @@ paths:
           description: "Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option."
           schema:
             type: "boolean"
+        - name: "Inlay-Revalidate"
+          in: "header"
+          description: "Use pending to opt in to revalidation of a copy-only result."
+          schema:
+            type: "string"
+        - name: "If-None-Match"
+          in: "header"
+          description: "One exact ETag from an already displayed, validated result on this connection."
+          schema:
+            type: "string"
     delete:
       operationId: "deleteGeneration"
       responses:

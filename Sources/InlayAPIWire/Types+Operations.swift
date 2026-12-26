@@ -1723,12 +1723,28 @@ public enum Operations {
             public var query: Operations.GetGeneration.Input.Query
             /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/header`.
             public struct Headers: Sendable, Hashable {
+                /// Use pending to opt in to revalidation of a copy-only result.
+                ///
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/header/Inlay-Revalidate`.
+                public var inlayRevalidate: Swift.String?
+                /// One exact ETag from an already displayed, validated result on this connection.
+                ///
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/header/If-None-Match`.
+                public var ifNoneMatch: Swift.String?
                 public var accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.GetGeneration.AcceptableContentType>]
                 /// Creates a new `Headers`.
                 ///
                 /// - Parameters:
+                ///   - inlayRevalidate: Use pending to opt in to revalidation of a copy-only result.
+                ///   - ifNoneMatch: One exact ETag from an already displayed, validated result on this connection.
                 ///   - accept:
-                public init(accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.GetGeneration.AcceptableContentType>] = .defaultValues()) {
+                public init(
+                    inlayRevalidate: Swift.String? = nil,
+                    ifNoneMatch: Swift.String? = nil,
+                    accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.GetGeneration.AcceptableContentType>] = .defaultValues()
+                ) {
+                    self.inlayRevalidate = inlayRevalidate
+                    self.ifNoneMatch = ifNoneMatch
                     self.accept = accept
                 }
             }
@@ -1751,6 +1767,22 @@ public enum Operations {
         }
         @frozen public enum Output: Sendable, Hashable {
             public struct Ok: Sendable, Hashable {
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/responses/200/headers`.
+                public struct Headers: Sendable, Hashable {
+                    /// Opaque validator for an eligible pending result, only on opt-in.
+                    ///
+                    /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/responses/200/headers/ETag`.
+                    public var eTag: Swift.String?
+                    /// Creates a new `Headers`.
+                    ///
+                    /// - Parameters:
+                    ///   - eTag: Opaque validator for an eligible pending result, only on opt-in.
+                    public init(eTag: Swift.String? = nil) {
+                        self.eTag = eTag
+                    }
+                }
+                /// Received HTTP response headers
+                public var headers: Operations.GetGeneration.Output.Ok.Headers
                 /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/responses/200/content`.
                 @frozen public enum Body: Sendable, Hashable {
                     /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/responses/200/content/application\/json`.
@@ -1773,8 +1805,13 @@ public enum Operations {
                 /// Creates a new `Ok`.
                 ///
                 /// - Parameters:
+                ///   - headers: Received HTTP response headers
                 ///   - body: Received HTTP response body
-                public init(body: Operations.GetGeneration.Output.Ok.Body) {
+                public init(
+                    headers: Operations.GetGeneration.Output.Ok.Headers = .init(),
+                    body: Operations.GetGeneration.Output.Ok.Body
+                ) {
+                    self.headers = headers
                     self.body = body
                 }
             }
@@ -1831,6 +1868,52 @@ public enum Operations {
                     default:
                         try throwUnexpectedResponseStatus(
                             expectedStatus: "noContent",
+                            response: self
+                        )
+                    }
+                }
+            }
+            public struct NotModified: Sendable, Hashable {
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/responses/304/headers`.
+                public struct Headers: Sendable, Hashable {
+                    /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/responses/304/headers/ETag`.
+                    public var eTag: Swift.String
+                    /// Creates a new `Headers`.
+                    ///
+                    /// - Parameters:
+                    ///   - eTag:
+                    public init(eTag: Swift.String) {
+                        self.eTag = eTag
+                    }
+                }
+                /// Received HTTP response headers
+                public var headers: Operations.GetGeneration.Output.NotModified.Headers
+                /// Creates a new `NotModified`.
+                ///
+                /// - Parameters:
+                ///   - headers: Received HTTP response headers
+                public init(headers: Operations.GetGeneration.Output.NotModified.Headers) {
+                    self.headers = headers
+                }
+            }
+            /// Unchanged pending result. No body.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/get(getGeneration)/responses/304`.
+            ///
+            /// HTTP response code: `304 notModified`.
+            case notModified(Operations.GetGeneration.Output.NotModified)
+            /// The associated value of the enum case if `self` is `.notModified`.
+            ///
+            /// - Throws: An error if `self` is not `.notModified`.
+            /// - SeeAlso: `.notModified`.
+            public var notModified: Operations.GetGeneration.Output.NotModified {
+                get throws {
+                    switch self {
+                    case let .notModified(response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "notModified",
                             response: self
                         )
                     }

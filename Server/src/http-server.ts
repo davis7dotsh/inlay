@@ -1,6 +1,7 @@
 import { pipeline, Readable } from "node:stream";
 import { constants, createBrotliCompress } from "node:zlib";
 import Fastify, { type FastifyRequest } from "fastify";
+import { createHmac, randomBytes } from "node:crypto";
 import {
   MAXIMUM_ARTIFACT_BYTES,
   MAXIMUM_CHUNK_BYTES,
@@ -65,6 +66,7 @@ function acceptsBrotli(header = "") {
 type IDParams = { id: string };
 export function createHTTPServer(service: GenerationService) {
   const actors = new WeakMap<FastifyRequest, RequestActor>();
+  const pendingResultKey = randomBytes(32);
   // Blunts online guessing of a human-chosen admin token; device tokens are
   // 256-bit random. In-memory only: a restart resets the window.
   const authFailures = new Map<string, { count: number; windowStartedAt: number }>();
@@ -235,7 +237,26 @@ export function createHTTPServer(service: GenerationService) {
         identifier(request.params.id),
         request.query.terminalOnly === "true",
       );
-      return record ?? reply.code(204).send();
+      if (!record) return reply.code(204).send();
+      if (
+        request.method !== "GET" ||
+        request.headers["inlay-revalidate"] !== "pending" ||
+        record.status !== "completed" ||
+        record.mode !== "dictation" ||
+        record.importedSource ||
+        record.delivery ||
+        !record.finalText ||
+        record.device.id !== deviceIDOf(request)
+      )
+        return record;
+
+      // Audio retention can change the body without changing updatedAt. Sign the
+      // exact response (including device and generation IDs), not a public hash.
+      const body = JSON.stringify(record);
+      const tag = `"inlay-${createHmac("sha256", pendingResultKey).update(body).digest("hex")}"`;
+      reply.header("ETag", tag);
+      if (request.headers["if-none-match"] === tag) return reply.code(304).send();
+      return reply.type("application/json; charset=utf-8").send(body);
     },
   );
   app.post<{

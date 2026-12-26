@@ -88,7 +88,12 @@ struct ServerClient: Sendable {
         var request = try request(path: path, method: method, body: body, query: query)
         if let timeout { request.timeoutInterval = timeout }
         let (data, response) = try await session.data(for: request)
-        try Self.validate(response, data: data)
+        return try Self.decodeJSON(data, response: response, requiredStatus: requiredStatus)
+    }
+
+    private static func decodeJSON<Response: APIWireModel>(_ data: Data, response: URLResponse,
+                                                           requiredStatus: Int? = nil) throws -> Response {
+        try validate(response, data: data)
         if let requiredStatus, (response as? HTTPURLResponse)?.statusCode != requiredStatus {
             throw ServerClientError.invalidResponse
         }
@@ -182,6 +187,27 @@ extension ServerClient {
         guard record.id == id else { throw ServerClientError.invalidResponse }
         return record
     }
+
+    /// Only a matching, bodyless 304 may stand in for the result already on screen.
+    func pendingGeneration(_ id: UUID, matching previous: String?) async throws -> (record: GenerationRecord, validator: String?)? {
+        var request = try request(path: "v1/generations/\(id)")
+        request.setValue("pending", forHTTPHeaderField: "Inlay-Revalidate")
+        if let previous { request.setValue(previous, forHTTPHeaderField: "If-None-Match") }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ServerClientError.invalidResponse }
+        let tag = http.value(forHTTPHeaderField: "ETag")
+        if http.statusCode == 304 {
+            if let previous, tag == previous, data.isEmpty { return nil }
+            return (try await generation(id), nil)
+        }
+        let record: GenerationRecord = try Self.decodeJSON(data, response: http)
+        guard record.id == id else { throw ServerClientError.invalidResponse }
+        guard http.statusCode == 200, let tag, tag.wholeMatch(of: #/"inlay-[0-9a-f]{64}"/#) != nil else {
+            return (record, nil)
+        }
+        return (record, tag)
+    }
+
     func create(_ value: CreateGenerationRequest) async throws -> GenerationRecord {
         // A released hold can cancel startup while the server is accepting this
         // request. Keep its response alive so the caller can cancel the returned

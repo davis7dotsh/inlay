@@ -1083,7 +1083,12 @@ export interface operations {
         /** @description Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option. */
         terminalOnly?: boolean;
       };
-      header?: never;
+      header?: {
+        /** @description Use pending to opt in to revalidation of a copy-only result. */
+        "Inlay-Revalidate"?: string;
+        /** @description One exact ETag from an already displayed, validated result on this connection. */
+        "If-None-Match"?: string;
+      };
       path: {
         id: components["schemas"]["UUID"];
       };
@@ -1094,6 +1099,8 @@ export interface operations {
       /** @description Success */
       200: {
         headers: {
+          /** @description Opaque validator for an eligible pending result, only on opt-in. */
+          ETag?: string;
           [name: string]: unknown;
         };
         content: {
@@ -1103,6 +1110,14 @@ export interface operations {
       /** @description No content. The generation is not terminal and terminalOnly=true was requested. */
       204: {
         headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Unchanged pending result. No body. */
+      304: {
+        headers: {
+          ETag: string;
           [name: string]: unknown;
         };
         content?: never;
