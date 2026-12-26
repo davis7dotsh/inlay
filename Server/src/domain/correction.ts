@@ -58,7 +58,11 @@ const contractions: Record<string, string[]> = {
 type Token = { word: string; start: number; end: number };
 type Span = { start: number; end: number };
 
-const graphemes = (text: string) => Array.from(segmenter.segment(text), (part) => part.segment);
+// Lowercase ASCII word tokens have one grapheme per code unit. In particular,
+// do not split a Unicode lowercase expansion such as İ → i + combining dot.
+const graphemes = (word: string) =>
+  /^[a-z0-9']+$/u.test(word) ? word : Array.from(segmenter.segment(word), (part) => part.segment);
+type Graphemes = ReturnType<typeof graphemes>;
 const same = <T>(left: readonly T[], right: readonly T[]) =>
   left.length === right.length && left.every((value, index) => value === right[index]);
 const words = (text: string) => tokens(text).map((token) => token.word);
@@ -333,25 +337,51 @@ function withinValidationBudget(original: string, candidate: string) {
   return comparisons <= Math.floor(maxScanComparisons / width);
 }
 
-function editDistance(left: string, right: string) {
-  const a = graphemes(left);
-  const b = graphemes(right);
-  if (Math.abs(a.length - b.length) > 2) return 3;
-  const row = Uint32Array.from({ length: b.length + 1 }, (_, index) => index);
-  for (let i = 0; i < a.length; i++) {
-    let diagonal = row[0]!;
-    row[0] = i + 1;
-    for (let j = 0; j < b.length; j++) {
-      const old = row[j + 1]!;
-      row[j + 1] = Math.min(row[j]! + 1, old + 1, diagonal + (a[i] === b[j] ? 0 : 1));
+function wordSegments() {
+  const cache = new Map<string, Graphemes>();
+  return (word: string) => {
+    const cached = cache.get(word);
+    if (cached !== undefined) return cached;
+    const parts = graphemes(word);
+    cache.set(word, parts);
+    return parts;
+  };
+}
+
+function preferredWords(candidates: Iterable<string>) {
+  const result: { word: string; parts: Graphemes }[] = [];
+  for (const word of candidates) {
+    const parts = graphemes(word);
+    if (parts.length >= 4) result.push({ word, parts });
+  }
+  return result;
+}
+
+function withinEdits(a: Graphemes, b: Graphemes, radius: 1 | 2) {
+  if (Math.abs(a.length - b.length) > radius) return false;
+  const row = new Uint32Array(b.length + 1);
+  for (let j = 0; j < row.length; j++) row[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    // Outside this band the length difference alone exceeds the radius.
+    const start = Math.max(1, i - radius);
+    const end = Math.min(b.length, i + radius);
+    let diagonal = row[start - 1]!;
+    row[start - 1] = start === 1 ? i : radius + 1;
+    let minimum = row[start - 1]!;
+    for (let j = start; j <= end; j++) {
+      const old = row[j]!;
+      row[j] = Math.min(row[j - 1]! + 1, old + 1, diagonal + (a[i - 1] === b[j - 1] ? 0 : 1));
+      minimum = Math.min(minimum, row[j]!);
       diagonal = old;
     }
+    if (minimum > radius) return false;
   }
-  return row[b.length]!;
+  return row[b.length]! <= radius;
 }
 
 function equivalence(preferred: Set<string>) {
   const cache = new Map<string, Map<string, boolean>>();
+  const segments = wordSegments();
   return (left: string, right: string) => {
     if (left === right) return true;
     if (!preferred.has(right)) return false;
@@ -362,10 +392,9 @@ function equivalence(preferred: Set<string>) {
     }
     const cached = matches.get(right);
     if (cached !== undefined) return cached;
-    const equivalent =
-      characterCount(left, 3) >= 4 &&
-      characterCount(right, 3) >= 4 &&
-      editDistance(left, right) <= 2;
+    const a = segments(left);
+    const b = segments(right);
+    const equivalent = a.length >= 4 && b.length >= 4 && withinEdits(a, b, 2);
     matches.set(right, equivalent);
     return equivalent;
   };
@@ -655,7 +684,9 @@ function omittingVerifiedHesitations(original: string, candidate: string) {
 
 function recognizedTerms(text: string, candidates: Set<string>) {
   const input = tokens(text);
-  const preferred = [...candidates].filter((term) => characterCount(term, 3) >= 4).sort();
+  const preferred = preferredWords([...candidates].sort());
+  if (!preferred.length) return input;
+  const segments = wordSegments();
   const result: Token[] = [];
   let index = 0;
   while (index < input.length) {
@@ -663,7 +694,7 @@ function recognizedTerms(text: string, candidates: Set<string>) {
     for (const width of [3, 2]) {
       if (index + width > input.length) continue;
       const fragments = input.slice(index, index + width);
-      if (!fragments.every((token) => characterCount(token.word, 1) >= 2)) continue;
+      if (!fragments.every((token) => segments(token.word).length >= 2)) continue;
       if (
         !fragments.slice(1).every((right, offset) => {
           const left = fragments[offset]!;
@@ -671,10 +702,14 @@ function recognizedTerms(text: string, candidates: Set<string>) {
         })
       )
         continue;
-      const phrase = fragments.map((token) => token.word).join("");
-      const term = preferred.find((term) => editDistance(phrase, term) <= 1);
+      const phrase = graphemes(fragments.map((token) => token.word).join(""));
+      const term = preferred.find(({ parts }) => withinEdits(phrase, parts, 1));
       if (term === undefined) continue;
-      result.push({ word: term, start: input[index]!.start, end: input[index + width - 1]!.end });
+      result.push({
+        word: term.word,
+        start: input[index]!.start,
+        end: input[index + width - 1]!.end,
+      });
       index += width;
       joined = true;
       break;
@@ -820,10 +855,10 @@ function acceptsEdit(edit: Edit, termSpellings: Set<string>, fragments: Set<numb
     const from = removed.join("");
     const to = added.join("");
     // Spacing and hyphenation ("in to" → "into"), or a dictionary spelling.
-    return (
-      from === to ||
-      (termSpellings.has(to) && characterCount(to, 3) >= 4 && editDistance(from, to) <= 2)
-    );
+    if (from === to) return true;
+    if (!termSpellings.has(to)) return false;
+    const target = graphemes(to);
+    return target.length >= 4 && withinEdits(graphemes(from), target, 2);
   }
   if (removed.length > maxDeletedWords) return false;
   // Deleting one of two repeated stretches can be described at several
@@ -974,7 +1009,8 @@ export function worthProofreading(text: string, preferredTerms: string[] = []) {
   if (!input.length) return false;
   if (!sentenceEnd.test(source) || /(?:^|[.!?]\p{White_Space}+)\p{Ll}/u.test(source)) return true;
   if (repairCues(source).length) return true;
-  const termWords = preferredTerms.flatMap(words).filter((word) => characterCount(word, 3) >= 4);
+  const checked = new Set(preferredTerms.flatMap(words));
+  const termWords = preferredWords(checked);
   const fragments = cutOffs(source, input);
   let sinceSentenceEnd = 0;
   for (let index = 0; index < input.length; index++) {
@@ -989,15 +1025,17 @@ export function worthProofreading(text: string, preferredTerms: string[] = []) {
     if (next !== undefined && word === input[index + 2]?.word && next === input[index + 3]?.word)
       return true;
     // A near miss of a dictionary term is something the model can respell.
-    if (
-      characterCount(word, 3) >= 4 &&
-      termWords.some(
-        (term) =>
-          term !== word && editDistance(word, term) <= (characterCount(term, 7) >= 7 ? 2 : 1),
-      ) &&
-      !termWords.includes(word)
-    )
-      return true;
+    // Exact spellings suppress near misses. A missed word need only be checked
+    // once, but the context-dependent checks above still run for every token.
+    if (termWords.length && !checked.has(word)) {
+      checked.add(word);
+      const parts = graphemes(word);
+      if (
+        parts.length >= 4 &&
+        termWords.some((term) => withinEdits(parts, term.parts, term.parts.length >= 7 ? 2 : 1))
+      )
+        return true;
+    }
     const gap = source.slice(input[index]!.end, input[index + 1]?.start ?? source.length);
     sinceSentenceEnd = /[.!?\n]/u.test(gap) ? 0 : sinceSentenceEnd + 1;
     if (sinceSentenceEnd >= unpunctuatedRun) return true;
