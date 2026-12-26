@@ -38,6 +38,8 @@ Inlay's native-history filter is `source=inlay`. Update client and server togeth
 
 Errors are `APIErrorResponse`; relevant codes 400 invalid input, 401 auth, 404 missing, 409 stale/conflict, 413 limits, 503 unavailable. A credential is required on every route except liveness: each Mac's per-device token, or the admin token on device routes only (403 `enrollment_required` elsewhere). History is shared across enrolled devices; only the owning device may mutate its own non-terminal generation. Remote connections use HTTPS; localhost and explicit Tailscale endpoints can use HTTP. No credentials in URLs or diagnostics.
 
+`GET /v1/generations/:id` normally returns the full record. A device checking its own pending dictation can send `Inlay-Revalidate: pending`. A completed, undelivered result with copyable text then includes an opaque, server-local `ETag` for the exact response. Only while that validated result is still shown on the same connection may the client send that single tag in `If-None-Match`. An exact match returns `304` with the same tag and no body. Otherwise the server returns the full record or the usual error, including `404` after deletion. Responses remain `no-store`; tags are kept only in memory, not with pending receipts.
+
 ## Generation semantics
 
 - Server owns settings/dictionary, inference, formatting, proofreading, rewrite guards, composition, artifacts and history. The client owns the local recording spool, private insertion anchors, and device preferences.

@@ -1055,7 +1055,12 @@ export interface operations {
   getGeneration: {
     parameters: {
       query?: never;
-      header?: never;
+      header?: {
+        /** @description Use pending to opt in to revalidation of a copy-only result. */
+        "Inlay-Revalidate"?: string;
+        /** @description One exact ETag from an already displayed, validated result on this connection. */
+        "If-None-Match"?: string;
+      };
       path: {
         id: components["schemas"]["UUID"];
       };
@@ -1066,11 +1071,21 @@ export interface operations {
       /** @description Success */
       200: {
         headers: {
+          /** @description Opaque validator for an eligible pending result, only on opt-in. */
+          ETag?: string;
           [name: string]: unknown;
         };
         content: {
           "application/json": components["schemas"]["GenerationRecord"];
         };
+      };
+      /** @description Unchanged pending result. No body. */
+      304: {
+        headers: {
+          ETag: string;
+          [name: string]: unknown;
+        };
+        content?: never;
       };
       default: components["responses"]["APIError"];
     };

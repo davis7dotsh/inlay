@@ -146,6 +146,8 @@ final class InlayController: ObservableObject {
     let preferences: ClientPreferencesStore
     private let pendingStore: PendingGenerationsStore
     @Published private var pendingEntries: [PendingGenerationEntry]
+    // Only for validated, displayed copy-only results on this connection. Never persisted.
+    private var pendingResultTags: [UUID: String] = [:]
     private var connectionRevision = 0
     /// Client data directory; takes are spooled under its `recordings` folder.
     private let clientRoot: URL
@@ -459,6 +461,7 @@ final class InlayController: ObservableObject {
             return
         }
         connectionRevision += 1
+        pendingResultTags.removeAll()
         continuationAnchors.removeAll()
         // Other servers' pending receipts stay on disk until the user switches back.
         keepCancelledTake()
@@ -541,8 +544,9 @@ final class InlayController: ObservableObject {
             let response = try await connection.enroll(
                 device: DeviceIdentity(id: preferences.deviceID, name: preferences.deviceName))
             // A connection change mid-enroll must not store the old server's token under the new one.
-            guard endpoint == preferences.endpoint else { return false }
-            return preferences.replaceToken(response.token)
+            guard endpoint == preferences.endpoint, preferences.replaceToken(response.token) else { return false }
+            pendingResultTags.removeAll()
+            return true
         } catch { return false }
     }
 
@@ -1112,7 +1116,10 @@ final class InlayController: ObservableObject {
         let remaining = pendingEntries.filter { $0.id != id || $0.endpoint != endpoint }
         guard remaining.count != pendingEntries.count else { return true }
         pendingEntries = remaining
-        if endpoint == preferences.endpoint { undeliveredResults.removeAll { $0.id == id } }
+        if endpoint == preferences.endpoint {
+            pendingResultTags[id] = nil
+            undeliveredResults.removeAll { $0.id == id }
+        }
         return savePendingEntries()
     }
 
@@ -1133,12 +1140,24 @@ final class InlayController: ObservableObject {
         for entry in pendingEntries where entry.endpoint == endpoint {
             guard isCurrentConnection() else { return }
             guard isUnowned(entry) else { continue }
-            let record: GenerationRecord
-            do { record = try await connection.generation(entry.id) }
-            catch ServerClientError.rejected(404, _, _) { removeIfStillPending(entry); continue }
+            // A failed or interrupted read must leave the next poll unconditional.
+            let previous = pendingResultTags.removeValue(forKey: entry.id)
+            let result: (record: GenerationRecord, validator: String?)?
+            do {
+                if entry.receipt == nil, entry.disposition == nil, !entry.isTest {
+                    let shown = undeliveredResults.contains { $0.id == entry.id }
+                    result = try await connection.pendingGeneration(entry.id, matching: shown ? previous : nil)
+                } else {
+                    result = (try await connection.generation(entry.id), nil)
+                }
+            } catch ServerClientError.rejected(404, _, _) { removeIfStillPending(entry); continue }
             catch { continue }
             guard isCurrentConnection() else { return }
             guard isUnowned(entry) else { continue }
+            guard let (record, tag) = result else {
+                if undeliveredResults.contains(where: { $0.id == entry.id }) { pendingResultTags[entry.id] = previous }
+                continue
+            }
             switch record.status {
             case .completed:
                 if record.delivery == nil, let receipt = entry.receipt ?? (entry.disposition == .historyOnly
@@ -1149,9 +1168,13 @@ final class InlayController: ObservableObject {
                         refreshHistory()
                     } catch {}
                 } else if record.delivery == nil, !record.finalText.isEmpty {
-                    if !undeliveredResults.contains(where: { $0.id == record.id }) {
+                    if let index = undeliveredResults.firstIndex(where: { $0.id == record.id }) {
+                        // Keep the tag paired with what is shown if the server changed the record.
+                        if tag != nil, undeliveredResults[index] != record { undeliveredResults[index] = record }
+                    } else {
                         undeliveredResults.append(record)
                     }
+                    pendingResultTags[record.id] = tag
                 } else { removePendingEntry(entry.id, endpoint: endpoint) }
             case .failed, .cancelled:
                 removePendingEntry(entry.id, endpoint: endpoint)
