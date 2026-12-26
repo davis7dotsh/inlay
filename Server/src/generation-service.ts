@@ -1194,7 +1194,7 @@ export class GenerationService {
     const ids = this.historyIDs(source);
     let start = 0;
     if (before) {
-      const index = ids.indexOf(before.toUpperCase());
+      const index = typeof before === "string" ? ids.indexOf(before.toUpperCase()) : -1;
       if (index < 0)
         throw new ServiceError(
           400,
