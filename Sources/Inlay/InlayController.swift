@@ -439,9 +439,12 @@ final class InlayController: ObservableObject {
                 let (saved, history) = try await (settings, page)
                 guard revision == connectionRevision, source == historySourceFilter, !Task.isCancelled else { return }
                 sharedPreferences = saved
+                let ids = Set(history.items.map(\.id))
+                // Keep older pages only while they join the newest one. After a long
+                // closed period the rows between them would otherwise be unreachable.
                 if generations.count > history.items.count, history.nextCursor != nil,
+                   generations.contains(where: { ids.contains($0.id) }),
                    let oldest = history.items.last?.createdAt {
-                    let ids = Set(history.items.map(\.id))
                     let older = generations.filter { $0.createdAt < oldest && !ids.contains($0.id) }
                     generations = history.items + older
                 } else {
