@@ -1,5 +1,15 @@
 import Foundation
 
+// A custom decoder may supply preconstructed mutable values for an array. Decode
+// through this private type so each child must pass its validating initializer.
+private struct Validated<Value: Decodable>: Decodable {
+    let value: Value
+
+    init(from decoder: Decoder) throws {
+        value = try Value(from: decoder)
+    }
+}
+
 public struct DictionaryEntry: Codable, Equatable, Sendable, Identifiable {
     public var id: String
     public var term: String
@@ -59,7 +69,8 @@ public struct DictionaryList: Codable, Equatable, Sendable, Identifiable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(id: try values.decode(String.self, forKey: .id),
                   name: try values.decode(String.self, forKey: .name),
-                  entries: values.contains(.entries) ? try values.decode([DictionaryEntry].self, forKey: .entries) : [])
+                  entries: values.contains(.entries)
+                    ? try values.decode([Validated<DictionaryEntry>].self, forKey: .entries).map(\.value) : [])
         // DictionaryEntry.init(from:) already validated each decoded entry.
         if let error = validationError(checkingEachEntry: false) {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: error))
@@ -100,7 +111,7 @@ public struct PersonalDictionary: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(lists: try values.decode([DictionaryList].self, forKey: .lists))
+        self.init(lists: try values.decode([Validated<DictionaryList>].self, forKey: .lists).map(\.value))
         // DictionaryList.init(from:) already validated each list and its entries.
         if let error = validationError(checkingEachList: false) {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: error))
