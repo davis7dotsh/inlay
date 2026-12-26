@@ -104,7 +104,9 @@ final class InlayController: ObservableObject {
     @Published var statusMessage = "Connecting to server…"
     @Published private(set) var hudProgressText: String?
     @Published private(set) var hudModelState: HUDModelState?
-    @Published private(set) var serverHealth: ServerHealth?
+    @Published private(set) var serverHealth: ServerHealth? {
+        didSet { if serverHealth == nil { hasServerSnapshot = false } }
+    }
     @Published private(set) var serverStatusMessage = "Connecting…"
     @Published private(set) var isCheckingServer = false
     @Published private(set) var isSavingPreferences = false
@@ -219,6 +221,13 @@ final class InlayController: ObservableObject {
     @Published private var pendingDictations: [PendingDictation] = []
     private var uploadTask: Task<UploadOutcome, Error>?
     private var activeSpool: RecordingSpool?
+    var isMainWindowOpen = false {
+        didSet { if isMainWindowOpen, !oldValue { refreshServer() } }
+    }
+    private var hasServerSnapshot = false
+    private var healthOnlyTicks = 0
+    private enum RefreshRequest { case explicit, afterEnrollment }
+    private var pendingRefresh: RefreshRequest?
     private var refreshTask: Task<Void, Never>?
     private var monitorTask: Task<Void, Never>?
     private var hudTask: Task<Void, Never>?
@@ -328,12 +337,13 @@ final class InlayController: ObservableObject {
         refreshSavedRecordingCount()
         refreshServer()
         monitorTask = Task { [weak self] in
-            var count = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(self?.activity == .transcribing ? 1 : 5)) } catch { return }
                 guard let self, !isShuttingDown else { return }
-                await checkServer(refreshData: count % 3 == 0 && !isBusy)
-                count += 1
+                if isCheckingServer { continue }
+                let refreshData = !isBusy && healthOnlyTicks == 0 && (isMainWindowOpen || !hasServerSnapshot)
+                if healthOnlyTicks > 0 { healthOnlyTicks -= 1 }
+                await checkServer(refreshData: refreshData)
             }
         }
     }
@@ -359,12 +369,21 @@ final class InlayController: ObservableObject {
     }
 
     func refreshServer() {
+        pendingRefresh = .explicit
+        scheduleRefresh()
+    }
+
+    private func scheduleRefresh() {
+        guard !isCheckingServer, !isShuttingDown else { return }
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in await self?.checkServer(refreshData: true) }
     }
 
     private func checkServer(refreshData: Bool) async {
-        guard !isCheckingServer, !isShuttingDown else { return }
+        guard !isCheckingServer, !isShuttingDown, !Task.isCancelled else { return }
+        // A timer or HUD check may start before the scheduled explicit refresh.
+        let request = pendingRefresh
+        pendingRefresh = nil
         guard serverClientFactory != nil || !preferences.token.isEmpty else {
             // An empty profile cannot authenticate. Repeated health requests would
             // consume the server's failed-auth budget, including for other clients.
@@ -382,14 +401,18 @@ final class InlayController: ObservableObject {
         var needsHUDObservation = false
         defer {
             isCheckingServer = false
-            if needsHUDObservation, !isShuttingDown {
+            // Coalesce requests made during a check, rather than cancelling
+            // reconciliation or losing a reopen behind an in-flight heartbeat.
+            if pendingRefresh != nil {
+                scheduleRefresh()
+            } else if needsHUDObservation, !isShuttingDown {
                 Task { [weak self] in await self?.checkServer(refreshData: false) }
             }
         }
         do {
             let connection = try client()
             let health = try await connection.health()
-            guard endpoint == preferences.endpoint, !Task.isCancelled else { return }
+            guard revision == connectionRevision, !Task.isCancelled else { return }
             serverHealth = health
             if observedSession == sessionID,
                observedModel?.generationID == hudModelState?.generationID,
@@ -405,16 +428,23 @@ final class InlayController: ObservableObject {
             serverStatusMessage = health.apiVersion != InlayAPI.version ? "Server API version is incompatible"
                 : (health.ready ? "Server online" : (health.message ?? "Server models are not ready"))
             if !isBusy, activity == .idle { statusMessage = isServerReady ? "Ready when you are" : serverStatusMessage }
-            if refreshData {
+            if refreshData || request != nil {
+                // Pace actual data attempts, not failed health probes. Even a
+                // partial snapshot must leave two ticks for pending work and recovery.
+                healthOnlyTicks = 2
+                hasServerSnapshot = false
                 let source = historySourceFilter
                 async let settings = connection.preferences()
                 async let page = connection.history(source: source == "all" ? nil : source)
                 let (saved, history) = try await (settings, page)
-                guard endpoint == preferences.endpoint, source == historySourceFilter, !Task.isCancelled else { return }
+                guard revision == connectionRevision, source == historySourceFilter, !Task.isCancelled else { return }
                 sharedPreferences = saved
+                let ids = Set(history.items.map(\.id))
+                // Keep older pages only while they join the newest one. After a long
+                // closed period the rows between them would otherwise be unreachable.
                 if generations.count > history.items.count, history.nextCursor != nil,
+                   generations.contains(where: { ids.contains($0.id) }),
                    let oldest = history.items.last?.createdAt {
-                    let ids = Set(history.items.map(\.id))
                     let older = generations.filter { $0.createdAt < oldest && !ids.contains($0.id) }
                     generations = history.items + older
                 } else {
@@ -422,11 +452,13 @@ final class InlayController: ObservableObject {
                     historyCursor = history.nextCursor
                     hasMoreHistory = history.nextCursor != nil
                 }
+                let loadedDevices = await refreshDevices()
+                guard revision == connectionRevision, !Task.isCancelled else { return }
+                hasServerSnapshot = loadedDevices && serverHealth != nil
             }
-            if refreshData { await refreshDevices() }
             await reconcilePendingGenerations(connection, endpoint: endpoint, revision: revision)
             if health.ready, health.apiVersion == InlayAPI.version, recoveryTask == nil,
-               endpoint == preferences.endpoint, !isShuttingDown, !Task.isCancelled {
+               revision == connectionRevision, !isShuttingDown, !Task.isCancelled {
                 // Keep health checks independent; cancel this endpoint-bound job on a switch or quit.
                 recoveryTask = Task { [weak self] in
                     guard let self else { return }
@@ -436,13 +468,15 @@ final class InlayController: ObservableObject {
             }
         } catch is CancellationError {
         } catch {
-            guard endpoint == preferences.endpoint, !Task.isCancelled else { return }
-            if let clientError = error as? ServerClientError,
+            guard revision == connectionRevision, !Task.isCancelled else { return }
+            if request != .afterEnrollment, let clientError = error as? ServerClientError,
                case .rejected(let status, _, let code) = clientError,
-               status == 403, code == "enrollment_required", !isBusy,
-               await enrollThisDevice() {
-                refreshServer()
-                return
+               status == 403, code == "enrollment_required", !isBusy {
+                if await enrollThisDevice() {
+                    pendingRefresh = .afterEnrollment
+                    return
+                }
+                guard revision == connectionRevision, !Task.isCancelled else { return }
             }
             keepCancelledTake()
             serverHealth = nil
@@ -459,6 +493,8 @@ final class InlayController: ObservableObject {
             return
         }
         connectionRevision += 1
+        healthOnlyTicks = 0
+        refreshTask?.cancel()
         continuationAnchors.removeAll()
         // Other servers' pending receipts stay on disk until the user switches back.
         keepCancelledTake()
@@ -536,20 +572,24 @@ final class InlayController: ObservableObject {
 
     private func enrollThisDevice() async -> Bool {
         guard let connection = try? client() else { return false }
-        let endpoint = preferences.endpoint
+        let revision = connectionRevision
         do {
             let response = try await connection.enroll(
                 device: DeviceIdentity(id: preferences.deviceID, name: preferences.deviceName))
             // A connection change mid-enroll must not store the old server's token under the new one.
-            guard endpoint == preferences.endpoint else { return false }
+            guard revision == connectionRevision, !Task.isCancelled else { return false }
             return preferences.replaceToken(response.token)
         } catch { return false }
     }
 
-    func refreshDevices() async {
-        guard let connection = try? client(), let list = try? await connection.devices() else { return }
+    @discardableResult
+    func refreshDevices() async -> Bool {
+        let revision = connectionRevision
+        guard let connection = try? client(), let list = try? await connection.devices(),
+              revision == connectionRevision, !Task.isCancelled else { return false }
         devices = list.devices
         legacyEnrollmentClosed = list.legacyEnrollmentClosed
+        return true
     }
 
     func revokeDevice(_ id: String) {
