@@ -225,6 +225,7 @@ final class InlayController: ObservableObject {
         didSet { if isMainWindowOpen, !oldValue { refreshServer() } }
     }
     private var hasServerSnapshot = false
+    private var healthOnlyTicks = 0
     private enum RefreshRequest { case explicit, afterEnrollment }
     private var pendingRefresh: RefreshRequest?
     private var refreshTask: Task<Void, Never>?
@@ -336,15 +337,13 @@ final class InlayController: ObservableObject {
         refreshSavedRecordingCount()
         refreshServer()
         monitorTask = Task { [weak self] in
-            var count = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(self?.activity == .transcribing ? 1 : 5)) } catch { return }
                 guard let self, !isShuttingDown else { return }
-                // Health alone can succeed before enrollment. Keep asking for
-                // the first snapshot after a disconnect, even with no window.
-                let refreshData = !isBusy && (!hasServerSnapshot || (isMainWindowOpen && count % 3 == 0))
+                if isCheckingServer { continue }
+                let refreshData = !isBusy && healthOnlyTicks == 0 && (isMainWindowOpen || !hasServerSnapshot)
+                if healthOnlyTicks > 0 { healthOnlyTicks -= 1 }
                 await checkServer(refreshData: refreshData)
-                count += 1
             }
         }
     }
@@ -430,6 +429,10 @@ final class InlayController: ObservableObject {
                 : (health.ready ? "Server online" : (health.message ?? "Server models are not ready"))
             if !isBusy, activity == .idle { statusMessage = isServerReady ? "Ready when you are" : serverStatusMessage }
             if refreshData || request != nil {
+                // Pace actual data attempts, not failed health probes. Even a
+                // partial snapshot must leave two ticks for pending work and recovery.
+                healthOnlyTicks = 2
+                hasServerSnapshot = false
                 let source = historySourceFilter
                 async let settings = connection.preferences()
                 async let page = connection.history(source: source == "all" ? nil : source)
@@ -487,6 +490,7 @@ final class InlayController: ObservableObject {
             return
         }
         connectionRevision += 1
+        healthOnlyTicks = 0
         refreshTask?.cancel()
         continuationAnchors.removeAll()
         // Other servers' pending receipts stay on disk until the user switches back.
