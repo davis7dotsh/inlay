@@ -392,11 +392,13 @@ paths:
       operationId: "recordDelivery"
       responses:
         "200":
-          description: "Success"
+          description: "Delivery recorded or already matched. Returns the full generation by default."
           content:
             "application/json":
               schema:
                 "$ref": "#/components/schemas/GenerationRecord"
+        "204":
+          description: "Delivery recorded or already matched. No body when ackOnly is true."
         default:
           "$ref": "#/components/responses/APIError"
       requestBody:
@@ -412,6 +414,11 @@ paths:
           required: true
           schema:
             "$ref": "#/components/schemas/UUID"
+        - name: "ackOnly"
+          in: "query"
+          description: "Request a bodyless acknowledgement. Older servers may still return the full generation."
+          schema:
+            type: "boolean"
   "/v1/generations/{id}/audio":
     delete:
       operationId: "deleteGenerationAudio"

@@ -2613,6 +2613,21 @@ public enum Operations {
                 }
             }
             public var path: Operations.RecordDelivery.Input.Path
+            /// - Remark: Generated from `#/paths/v1/generations/{id}/delivery/POST/query`.
+            public struct Query: Sendable, Hashable {
+                /// Request a bodyless acknowledgement. Older servers may still return the full generation.
+                ///
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/delivery/POST/query/ackOnly`.
+                public var ackOnly: Swift.Bool?
+                /// Creates a new `Query`.
+                ///
+                /// - Parameters:
+                ///   - ackOnly: Request a bodyless acknowledgement. Older servers may still return the full generation.
+                public init(ackOnly: Swift.Bool? = nil) {
+                    self.ackOnly = ackOnly
+                }
+            }
+            public var query: Operations.RecordDelivery.Input.Query
             /// - Remark: Generated from `#/paths/v1/generations/{id}/delivery/POST/header`.
             public struct Headers: Sendable, Hashable {
                 public var accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.RecordDelivery.AcceptableContentType>]
@@ -2635,14 +2650,17 @@ public enum Operations {
             ///
             /// - Parameters:
             ///   - path:
+            ///   - query:
             ///   - headers:
             ///   - body:
             public init(
                 path: Operations.RecordDelivery.Input.Path,
+                query: Operations.RecordDelivery.Input.Query = .init(),
                 headers: Operations.RecordDelivery.Input.Headers = .init(),
                 body: Operations.RecordDelivery.Input.Body
             ) {
                 self.path = path
+                self.query = query
                 self.headers = headers
                 self.body = body
             }
@@ -2676,7 +2694,7 @@ public enum Operations {
                     self.body = body
                 }
             }
-            /// Success
+            /// Delivery recorded or already matched. Returns the full generation by default.
             ///
             /// - Remark: Generated from `#/paths//v1/generations/{id}/delivery/post(recordDelivery)/responses/200`.
             ///
@@ -2694,6 +2712,41 @@ public enum Operations {
                     default:
                         try throwUnexpectedResponseStatus(
                             expectedStatus: "ok",
+                            response: self
+                        )
+                    }
+                }
+            }
+            public struct NoContent: Sendable, Hashable {
+                /// Creates a new `NoContent`.
+                public init() {}
+            }
+            /// Delivery recorded or already matched. No body when ackOnly is true.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/delivery/post(recordDelivery)/responses/204`.
+            ///
+            /// HTTP response code: `204 noContent`.
+            case noContent(Operations.RecordDelivery.Output.NoContent)
+            /// Delivery recorded or already matched. No body when ackOnly is true.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/delivery/post(recordDelivery)/responses/204`.
+            ///
+            /// HTTP response code: `204 noContent`.
+            public static var noContent: Self {
+                .noContent(.init())
+            }
+            /// The associated value of the enum case if `self` is `.noContent`.
+            ///
+            /// - Throws: An error if `self` is not `.noContent`.
+            /// - SeeAlso: `.noContent`.
+            public var noContent: Operations.RecordDelivery.Output.NoContent {
+                get throws {
+                    switch self {
+                    case let .noContent(response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "noContent",
                             response: self
                         )
                     }

@@ -93,8 +93,9 @@ struct ServerClient: Sendable {
         catch { throw ServerClientError.invalidResponse }
     }
 
-    func send(path: String, method: String, body: Data? = nil) async throws {
-        let (data, response) = try await session.data(for: request(path: path, method: method, body: body))
+    func send(path: String, method: String, body: Data? = nil, query: [URLQueryItem] = []) async throws {
+        let request = try request(path: path, method: method, body: body, query: query)
+        let (data, response) = try await session.data(for: request)
         try Self.validate(response, data: data)
     }
 
@@ -226,7 +227,9 @@ extension ServerClient {
         try await send(path: "v1/generations/\(id)/audio", method: "DELETE")
     }
     func delivery(_ id: UUID, receipt: DeliveryReceipt) async throws {
-        try await send(path: "v1/generations/\(id)/delivery", method: "POST", body: Self.encode(receipt))
+        // Older servers ignore ackOnly and still return the record. Both responses need only status validation.
+        try await send(path: "v1/generations/\(id)/delivery", method: "POST", body: Self.encode(receipt),
+                       query: [URLQueryItem(name: "ackOnly", value: "true")])
     }
 
     func audio(_ id: UUID, kind: AudioKind) async throws -> URL {

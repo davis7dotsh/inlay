@@ -259,12 +259,17 @@ export function createHTTPServer(service: GenerationService) {
   app.post<{ Params: IDParams }>("/v1/generations/:id/reprocess", async (request, reply) =>
     reply.code(202).send(await service.reprocess(identifier(request.params.id))),
   );
-  app.post<{ Params: IDParams }>("/v1/generations/:id/delivery", (request) =>
-    service.recordDelivery(
-      identifier(request.params.id),
-      validateBody("DeliveryReceipt", request.body),
-      deviceIDOf(request),
-    ),
+  app.post<{ Params: IDParams; Querystring: { ackOnly?: string } }>(
+    "/v1/generations/:id/delivery",
+    async (request, reply) => {
+      const record = await service.recordDelivery(
+        identifier(request.params.id),
+        validateBody("DeliveryReceipt", request.body),
+        deviceIDOf(request),
+      );
+      if (request.query.ackOnly === "true") return reply.code(204).send();
+      return record;
+    },
   );
   app.delete<{ Params: IDParams }>("/v1/generations/:id/audio", async (request, reply) => {
     await service.deleteAudio(identifier(request.params.id));
