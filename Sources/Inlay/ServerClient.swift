@@ -394,9 +394,12 @@ extension ServerClient {
                 if inference.outstanding != nil || pendingInference >= 32_000 || (finished && pendingInference > 0) {
                     return (inference, pendingInference, false)
                 }
-                guard keepOriginal else { return nil }
+                guard keepOriginal, let format = original.format else { return nil }
                 let pendingOriginal = snapshot.originalBytes - original.sent
-                if original.outstanding != nil || pendingOriginal >= 768_000 || (finished && pendingOriginal > 0) {
+                // Match the inference cadence so short takes don't leave the entire
+                // original to upload after release on slow links.
+                let liveBatchBytes = min(768_000, Int64(format.sampleRate * format.channels * 4 / 2))
+                if original.outstanding != nil || pendingOriginal >= liveBatchBytes || (finished && pendingOriginal > 0) {
                     return (original, pendingOriginal, true)
                 }
                 return nil
