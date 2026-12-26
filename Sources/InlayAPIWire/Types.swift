@@ -245,11 +245,13 @@ extension APIProtocol {
     /// - Remark: Generated from `#/paths//v1/generations/{id}/finish/post(finishGeneration)`.
     public func finishGeneration(
         path: Operations.FinishGeneration.Input.Path,
+        query: Operations.FinishGeneration.Input.Query = .init(),
         headers: Operations.FinishGeneration.Input.Headers = .init(),
         body: Operations.FinishGeneration.Input.Body
     ) async throws -> Operations.FinishGeneration.Output {
         try await finishGeneration(Operations.FinishGeneration.Input(
             path: path,
+            query: query,
             headers: headers,
             body: body
         ))

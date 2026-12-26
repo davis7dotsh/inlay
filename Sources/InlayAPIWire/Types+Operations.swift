@@ -2169,6 +2169,19 @@ public enum Operations {
                 }
             }
             public var path: Operations.FinishGeneration.Input.Path
+            /// - Remark: Generated from `#/paths/v1/generations/{id}/finish/POST/query`.
+            public struct Query: Sendable, Hashable {
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/finish/POST/query/compact`.
+                public var compact: Swift.Bool?
+                /// Creates a new `Query`.
+                ///
+                /// - Parameters:
+                ///   - compact:
+                public init(compact: Swift.Bool? = nil) {
+                    self.compact = compact
+                }
+            }
+            public var query: Operations.FinishGeneration.Input.Query
             /// - Remark: Generated from `#/paths/v1/generations/{id}/finish/POST/header`.
             public struct Headers: Sendable, Hashable {
                 public var accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.FinishGeneration.AcceptableContentType>]
@@ -2191,19 +2204,73 @@ public enum Operations {
             ///
             /// - Parameters:
             ///   - path:
+            ///   - query:
             ///   - headers:
             ///   - body:
             public init(
                 path: Operations.FinishGeneration.Input.Path,
+                query: Operations.FinishGeneration.Input.Query = .init(),
                 headers: Operations.FinishGeneration.Input.Headers = .init(),
                 body: Operations.FinishGeneration.Input.Body
             ) {
                 self.path = path
+                self.query = query
                 self.headers = headers
                 self.body = body
             }
         }
         @frozen public enum Output: Sendable, Hashable {
+            public struct Ok: Sendable, Hashable {
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/finish/POST/responses/200/content`.
+                @frozen public enum Body: Sendable, Hashable {
+                    /// - Remark: Generated from `#/paths/v1/generations/{id}/finish/POST/responses/200/content/application\/json`.
+                    case json(Components.Schemas.FinishReceipt)
+                    /// The associated value of the enum case if `self` is `.json`.
+                    ///
+                    /// - Throws: An error if `self` is not `.json`.
+                    /// - SeeAlso: `.json`.
+                    public var json: Components.Schemas.FinishReceipt {
+                        get throws {
+                            switch self {
+                            case let .json(body):
+                                return body
+                            }
+                        }
+                    }
+                }
+                /// Received HTTP response body
+                public var body: Operations.FinishGeneration.Output.Ok.Body
+                /// Creates a new `Ok`.
+                ///
+                /// - Parameters:
+                ///   - body: Received HTTP response body
+                public init(body: Operations.FinishGeneration.Output.Ok.Body) {
+                    self.body = body
+                }
+            }
+            /// Compact receipt for a sealed, non-terminal generation when compact=true.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/finish/post(finishGeneration)/responses/200`.
+            ///
+            /// HTTP response code: `200 ok`.
+            case ok(Operations.FinishGeneration.Output.Ok)
+            /// The associated value of the enum case if `self` is `.ok`.
+            ///
+            /// - Throws: An error if `self` is not `.ok`.
+            /// - SeeAlso: `.ok`.
+            public var ok: Operations.FinishGeneration.Output.Ok {
+                get throws {
+                    switch self {
+                    case let .ok(response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "ok",
+                            response: self
+                        )
+                    }
+                }
+            }
             public struct Accepted: Sendable, Hashable {
                 /// - Remark: Generated from `#/paths/v1/generations/{id}/finish/POST/responses/202/content`.
                 @frozen public enum Body: Sendable, Hashable {
@@ -2232,7 +2299,7 @@ public enum Operations {
                     self.body = body
                 }
             }
-            /// Success
+            /// Full record by default and on terminal replay.
             ///
             /// - Remark: Generated from `#/paths//v1/generations/{id}/finish/post(finishGeneration)/responses/202`.
             ///

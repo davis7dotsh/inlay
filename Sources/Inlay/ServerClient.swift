@@ -83,14 +83,17 @@ struct ServerClient: Sendable {
     }
 
     func json<Response: APIWireModel>(path: String, method: String = "GET", body: Data? = nil,
-                                      query: [URLQueryItem] = [], timeout: TimeInterval? = nil) async throws -> Response {
-        var request = try request(path: path, method: method, body: body, query: query)
-        if let timeout { request.timeoutInterval = timeout }
-        let (data, response) = try await session.data(for: request)
-        try Self.validate(response, data: data)
-        guard data.count <= 16 * 1_024 * 1_024 else { throw ServerClientError.invalidResponse }
+                                      query: [URLQueryItem] = []) async throws -> Response {
+        let (data, _) = try await jsonResponse(request(path: path, method: method, body: body, query: query))
         do { return try InlayAPI.decodeWire(Response.self, from: data) }
         catch { throw ServerClientError.invalidResponse }
+    }
+
+    private func jsonResponse(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await session.data(for: request)
+        let http = try Self.validate(response, data: data)
+        guard data.count <= 16 * 1_024 * 1_024 else { throw ServerClientError.invalidResponse }
+        return (data, http)
     }
 
     func send(path: String, method: String, body: Data? = nil) async throws {
@@ -108,7 +111,8 @@ struct ServerClient: Sendable {
         return decoder
     }
 
-    static func validate(_ response: URLResponse, data: Data = Data()) throws {
+    @discardableResult
+    static func validate(_ response: URLResponse, data: Data = Data()) throws -> HTTPURLResponse {
         guard let response = response as? HTTPURLResponse else { throw ServerClientError.invalidResponse }
         guard (200..<300).contains(response.statusCode) else {
             let message: String
@@ -128,6 +132,7 @@ struct ServerClient: Sendable {
             }
             throw ServerClientError.rejected(response.statusCode, message, code)
         }
+        return response
     }
 }
 
@@ -190,19 +195,37 @@ extension ServerClient {
             return record
         }.value
     }
-    func finish(_ id: UUID, value: FinishGenerationRequest) async throws -> GenerationRecord {
-        let body = try Self.encode(value)
+    func finish(_ id: UUID, value: FinishGenerationRequest) async throws -> FinishResult {
+        func matches(_ receivedID: UUID, _ inference: Int64?, _ original: Int64?) -> Bool {
+            receivedID == id && inference == value.inferenceFrames && original == value.originalFrames
+        }
+        var request = try request(path: "v1/generations/\(id)/finish", method: "POST", body: Self.encode(value),
+                                  query: [URLQueryItem(name: "compact", value: "true")])
+        // Sealing can sync several GB before replying; a control-request
+        // timeout would needlessly replay the same disk operation.
+        request.timeoutInterval = 120
         var failures = 0
         while true {
             do {
-                // Sealing can sync several GB before replying; a control-request
-                // timeout would needlessly replay the same disk operation.
-                let record: GenerationRecord = try await json(path: "v1/generations/\(id)/finish", method: "POST", body: body,
-                                                              timeout: 120)
-                guard record.id == id, record.status != .receiving,
-                      record.inferenceAudio?.frameCount == value.inferenceFrames,
-                      record.originalAudio?.frameCount == value.originalFrames else { throw ServerClientError.invalidResponse }
-                return record
+                let (data, http) = try await jsonResponse(request)
+                guard http.mimeType == "application/json" else { throw ServerClientError.invalidResponse }
+                switch http.statusCode {
+                case 200:
+                    guard let receipt = try? InlayAPI.decodeWire(FinishReceipt.self, from: data),
+                          matches(receipt.id, receipt.inferenceFrames, receipt.originalFrames) else {
+                        throw ServerClientError.invalidResponse
+                    }
+                    return .receipt(receipt)
+                case 202:
+                    // Older servers ignore the flag. Terminal replays also carry the full result.
+                    guard let record = try? InlayAPI.decodeWire(GenerationRecord.self, from: data),
+                          record.status != .receiving,
+                          matches(record.id, record.inferenceAudio?.frameCount, record.originalAudio?.frameCount) else {
+                        throw ServerClientError.invalidResponse
+                    }
+                    return .record(record)
+                default: throw ServerClientError.invalidResponse
+                }
             } catch {
                 try Task.checkCancellation()
                 // Sealing is idempotent for these exact frame counts: a replay
@@ -495,6 +518,16 @@ extension ServerClient {
         } catch {
             return Self.isTransient(error) ? .transient : .rejected
         }
+    }
+}
+
+enum FinishResult: Sendable {
+    case receipt(FinishReceipt)
+    case record(GenerationRecord)
+
+    var terminal: GenerationRecord? {
+        guard case .record(let record) = self, record.status.isTerminal else { return nil }
+        return record
     }
 }
 

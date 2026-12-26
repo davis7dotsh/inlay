@@ -192,6 +192,23 @@ public struct FinishGenerationRequest: Codable, Sendable {
     }
 }
 
+public struct FinishReceipt: Codable, Sendable {
+    public let id: UUID
+    public let status: GenerationStatus
+    public let inferenceFrames: Int64
+    public let originalFrames: Int64?
+
+    private enum CodingKeys: String, CodingKey { case id, status, inferenceFrames, originalFrames }
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(UUID.self, forKey: .id)
+        status = try fields.decode(GenerationStatus.self, forKey: .status)
+        inferenceFrames = try fields.decode(Int64.self, forKey: .inferenceFrames)
+        // The nullable count must be present: a missing field is not proof of omission.
+        originalFrames = try fields.decode(Int64?.self, forKey: .originalFrames)
+    }
+}
+
 public struct AudioArtifact: Codable, Equatable, Sendable {
     public var filename: String
     public var sampleRate: Int

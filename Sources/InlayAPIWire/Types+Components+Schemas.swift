@@ -1111,6 +1111,72 @@ extension Components {
                 ])
             }
         }
+        /// - Remark: Generated from `#/components/schemas/FinishReceipt`.
+        public struct FinishReceipt: Codable, Hashable, Sendable {
+            /// - Remark: Generated from `#/components/schemas/FinishReceipt/id`.
+            public var id: Components.Schemas.Uuid
+            /// - Remark: Generated from `#/components/schemas/FinishReceipt/status`.
+            @frozen public enum StatusPayload: String, Codable, Hashable, Sendable, CaseIterable {
+                case queued = "queued"
+                case transcribing = "transcribing"
+                case proofreading = "proofreading"
+            }
+            /// - Remark: Generated from `#/components/schemas/FinishReceipt/status`.
+            public var status: Components.Schemas.FinishReceipt.StatusPayload
+            /// - Remark: Generated from `#/components/schemas/FinishReceipt/inferenceFrames`.
+            public var inferenceFrames: Swift.Int64
+            /// - Remark: Generated from `#/components/schemas/FinishReceipt/originalFrames`.
+            public var originalFrames: Swift.Int64?
+            /// Creates a new `FinishReceipt`.
+            ///
+            /// - Parameters:
+            ///   - id:
+            ///   - status:
+            ///   - inferenceFrames:
+            ///   - originalFrames:
+            public init(
+                id: Components.Schemas.Uuid,
+                status: Components.Schemas.FinishReceipt.StatusPayload,
+                inferenceFrames: Swift.Int64,
+                originalFrames: Swift.Int64? = nil
+            ) {
+                self.id = id
+                self.status = status
+                self.inferenceFrames = inferenceFrames
+                self.originalFrames = originalFrames
+            }
+            public enum CodingKeys: String, CodingKey {
+                case id
+                case status
+                case inferenceFrames
+                case originalFrames
+            }
+            public init(from decoder: any Swift.Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                self.id = try container.decode(
+                    Components.Schemas.Uuid.self,
+                    forKey: .id
+                )
+                self.status = try container.decode(
+                    Components.Schemas.FinishReceipt.StatusPayload.self,
+                    forKey: .status
+                )
+                self.inferenceFrames = try container.decode(
+                    Swift.Int64.self,
+                    forKey: .inferenceFrames
+                )
+                self.originalFrames = try container.decodeIfPresent(
+                    Swift.Int64.self,
+                    forKey: .originalFrames
+                )
+                try decoder.ensureNoAdditionalProperties(knownKeys: [
+                    "id",
+                    "status",
+                    "inferenceFrames",
+                    "originalFrames"
+                ])
+            }
+        }
         /// - Remark: Generated from `#/components/schemas/AudioArtifact`.
         public struct AudioArtifact: Codable, Hashable, Sendable {
             /// - Remark: Generated from `#/components/schemas/AudioArtifact/filename`.

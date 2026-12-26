@@ -43,6 +43,7 @@ extension CreateGenerationRequest: APIWireModel { public typealias Wire = Compon
 extension AudioStreamFormat: APIWireModel { public typealias Wire = Components.Schemas.AudioStreamFormat }
 extension AudioChunkReceipt: APIWireModel { public typealias Wire = Components.Schemas.AudioChunkReceipt }
 extension FinishGenerationRequest: APIWireModel { public typealias Wire = Components.Schemas.FinishGenerationRequest }
+extension FinishReceipt: APIWireModel { public typealias Wire = Components.Schemas.FinishReceipt }
 extension AudioArtifact: APIWireModel { public typealias Wire = Components.Schemas.AudioArtifact }
 extension ModelProvenance: APIWireModel { public typealias Wire = Components.Schemas.ModelProvenance }
 extension DeliveryReceipt: APIWireModel { public typealias Wire = Components.Schemas.DeliveryReceipt }

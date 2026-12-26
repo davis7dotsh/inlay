@@ -569,6 +569,15 @@ export interface components {
       originalFrames?: number;
       continuationID?: components["schemas"]["UUID"];
     };
+    FinishReceipt: {
+      id: components["schemas"]["UUID"];
+      /** @enum {string} */
+      status: "queued" | "transcribing" | "proofreading";
+      /** Format: int64 */
+      inferenceFrames: number;
+      /** Format: int64 */
+      originalFrames: number | null;
+    };
     AudioArtifact: {
       filename: string;
       sampleRate: number;
@@ -1131,7 +1140,9 @@ export interface operations {
   };
   finishGeneration: {
     parameters: {
-      query?: never;
+      query?: {
+        compact?: boolean;
+      };
       header?: never;
       path: {
         id: components["schemas"]["UUID"];
@@ -1144,7 +1155,16 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Success */
+      /** @description Compact receipt for a sealed, non-terminal generation when compact=true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["FinishReceipt"];
+        };
+      };
+      /** @description Full record by default and on terminal replay. */
       202: {
         headers: {
           [name: string]: unknown;
