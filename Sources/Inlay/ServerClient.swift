@@ -288,15 +288,20 @@ extension ServerClient {
 
     func events(_ id: UUID, onUpdate: @escaping @Sendable (GenerationRecord) async -> Void) async throws -> GenerationRecord {
         var recoveryFailures = 0
+        var preferBrotli = true
         // Long takes can queue behind each other; a timeout here is not a failure.
         let deadline = ContinuousClock.now.advanced(by: .seconds(3_600))
         while true {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw ServerClientError.processingTimedOut }
-            do { return try await readEvents(id, deadline: deadline, onUpdate: onUpdate) }
+            do { return try await readEvents(id, deadline: deadline, preferBrotli: preferBrotli, onUpdate: onUpdate) }
             catch {
                 try Task.checkCancellation()
-                guard Self.isTransient(error) else { throw error }
+                if preferBrotli, let failure = error as? URLError,
+                   [.cannotDecodeContentData, .cannotDecodeRawData].contains(failure.code) {
+                    // Recover from a damaged compressed stream once, without retrying malformed records.
+                    preferBrotli = false
+                } else if !Self.isTransient(error) { throw error }
             }
             // A queue can outlive URLSession's request/resource timeout. Read
             // the durable record before reconnecting; a completed result must
@@ -334,10 +339,11 @@ extension ServerClient {
         return false
     }
 
-    private func readEvents(_ id: UUID, deadline: ContinuousClock.Instant,
+    private func readEvents(_ id: UUID, deadline: ContinuousClock.Instant, preferBrotli: Bool,
                             onUpdate: @escaping @Sendable (GenerationRecord) async -> Void) async throws -> GenerationRecord {
         var request = try request(path: "v1/generations/\(id)/events")
         request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
+        request.setValue(preferBrotli ? "br" : "identity", forHTTPHeaderField: "Accept-Encoding")
         let (bytes, response) = try await eventsSession.bytes(for: request)
         defer { bytes.task.cancel() }
         try Self.validate(response)

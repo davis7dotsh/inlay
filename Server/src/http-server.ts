@@ -1,4 +1,5 @@
-import { Readable } from "node:stream";
+import { pipeline, Readable } from "node:stream";
+import { constants, createBrotliCompress } from "node:zlib";
 import Fastify, { type FastifyRequest } from "fastify";
 import {
   MAXIMUM_ARTIFACT_BYTES,
@@ -43,6 +44,23 @@ const artifactName = (value: string) => {
     );
   return value as WisprFlowArtifactName;
 };
+
+// Only an explicit br offer opts in. An explicit refusal wins even across repeated fields.
+function acceptsBrotli(header = "") {
+  let br = 0;
+  let identity = 0;
+  for (const entry of header.toLowerCase().split(",")) {
+    const match = /^(br|identity)(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/.exec(
+      entry.trim(),
+    );
+    if (!match) continue;
+    const quality = Number(match[2] ?? 1);
+    if (match[1] === "identity") identity = Math.max(identity, quality);
+    else if (quality === 0) return false;
+    else br = Math.max(br, quality);
+  }
+  return br > 0 && br >= identity;
+}
 
 type IDParams = { id: string };
 export function createHTTPServer(service: GenerationService) {
@@ -285,7 +303,24 @@ export function createHTTPServer(service: GenerationService) {
     reply.raw.once("close", () => {
       source.destroy();
     });
-    return reply.type("application/x-ndjson").send(source);
+    reply.type("application/x-ndjson").header("Vary", "Accept-Encoding");
+    if (!acceptsBrotli(request.headers["accept-encoding"])) return reply.send(source);
+    // Keep the dictionary across records, but never wait for another event to flush a line.
+    let compressed: ReturnType<typeof createBrotliCompress>;
+    try {
+      compressed = createBrotliCompress({
+        flush: constants.BROTLI_OPERATION_FLUSH,
+        params: { [constants.BROTLI_PARAM_QUALITY]: 3, [constants.BROTLI_PARAM_LGWIN]: 20 },
+      });
+    } catch {
+      // The watcher is already registered. Let the identity stream consume and release it.
+      return reply.send(source);
+    }
+    const body = pipeline(source, compressed, (error) => {
+      // A failed stream must not look like a clean end of the response.
+      if (error && !reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.destroy();
+    });
+    return reply.header("Content-Encoding", "br").send(body);
   });
   app.get<{ Params: IDParams & { filename: string } }>(
     "/v1/generations/:id/artifacts/:filename",
