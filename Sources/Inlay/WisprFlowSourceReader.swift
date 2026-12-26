@@ -687,6 +687,7 @@ final class WisprFlowSourceReader: @unchecked Sendable {
         defer { sqlite3_finalize(statement) }
         var rows: [(UUID, RowLocator)] = []
         var skippedMalformedIDs = 0
+        let parseDate = makeDateParser()
         while try nextRow(statement, in: database.connection) {
             let idText = text(statement, column: 1) ?? ""
             guard let id = UUID(uuidString: idText) else {
@@ -1134,16 +1135,20 @@ final class WisprFlowSourceReader: @unchecked Sendable {
         }
     }
 
-    private static func parseDate(_ value: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS ZZZZZ"
-        if let date = formatter.date(from: value) { return date }
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss ZZZZZ"
-        if let date = formatter.date(from: value) { return date }
+    private static func makeDateParser() -> (String) -> Date? {
+        func sqlFormatter(_ format: String) -> DateFormatter {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            return formatter
+        }
+        let sqlMilliseconds = sqlFormatter("yyyy-MM-dd HH:mm:ss.SSS ZZZZZ")
+        let sqlSeconds = sqlFormatter("yyyy-MM-dd HH:mm:ss ZZZZZ")
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return iso.date(from: value)
+        return { value in
+            sqlMilliseconds.date(from: value) ?? sqlSeconds.date(from: value) ?? iso.date(from: value)
+        }
     }
 }
