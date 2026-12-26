@@ -3438,6 +3438,144 @@ public enum Operations {
             }
         }
     }
+    /// - Remark: HTTP `POST /v1/imports/wispr-flow/unchanged`.
+    /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/unchanged/post(unchangedWisprFlowImports)`.
+    public enum UnchangedWisprFlowImports {
+        public static let id: Swift.String = "unchangedWisprFlowImports"
+        public struct Input: Sendable, Hashable {
+            /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/header`.
+            public struct Headers: Sendable, Hashable {
+                public var accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.UnchangedWisprFlowImports.AcceptableContentType>]
+                /// Creates a new `Headers`.
+                ///
+                /// - Parameters:
+                ///   - accept:
+                public init(accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.UnchangedWisprFlowImports.AcceptableContentType>] = .defaultValues()) {
+                    self.accept = accept
+                }
+            }
+            public var headers: Operations.UnchangedWisprFlowImports.Input.Headers
+            /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/requestBody`.
+            @frozen public enum Body: Sendable, Hashable {
+                /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/requestBody/content/application\/json`.
+                case json(Components.Schemas.WisprFlowUnchangedRequest)
+            }
+            public var body: Operations.UnchangedWisprFlowImports.Input.Body
+            /// Creates a new `Input`.
+            ///
+            /// - Parameters:
+            ///   - headers:
+            ///   - body:
+            public init(
+                headers: Operations.UnchangedWisprFlowImports.Input.Headers = .init(),
+                body: Operations.UnchangedWisprFlowImports.Input.Body
+            ) {
+                self.headers = headers
+                self.body = body
+            }
+        }
+        @frozen public enum Output: Sendable, Hashable {
+            public struct Ok: Sendable, Hashable {
+                /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/responses/200/content`.
+                @frozen public enum Body: Sendable, Hashable {
+                    /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/responses/200/content/application\/json`.
+                    case json(Components.Schemas.WisprFlowUnchangedResponse)
+                    /// The associated value of the enum case if `self` is `.json`.
+                    ///
+                    /// - Throws: An error if `self` is not `.json`.
+                    /// - SeeAlso: `.json`.
+                    public var json: Components.Schemas.WisprFlowUnchangedResponse {
+                        get throws {
+                            switch self {
+                            case let .json(body):
+                                return body
+                            }
+                        }
+                    }
+                }
+                /// Received HTTP response body
+                public var body: Operations.UnchangedWisprFlowImports.Output.Ok.Body
+                /// Creates a new `Ok`.
+                ///
+                /// - Parameters:
+                ///   - body: Received HTTP response body
+                public init(body: Operations.UnchangedWisprFlowImports.Output.Ok.Body) {
+                    self.body = body
+                }
+            }
+            /// Verified unchanged, complete source-only sessions. No staging or archive writes.
+            ///
+            /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/unchanged/post(unchangedWisprFlowImports)/responses/200`.
+            ///
+            /// HTTP response code: `200 ok`.
+            case ok(Operations.UnchangedWisprFlowImports.Output.Ok)
+            /// The associated value of the enum case if `self` is `.ok`.
+            ///
+            /// - Throws: An error if `self` is not `.ok`.
+            /// - SeeAlso: `.ok`.
+            public var ok: Operations.UnchangedWisprFlowImports.Output.Ok {
+                get throws {
+                    switch self {
+                    case let .ok(response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "ok",
+                            response: self
+                        )
+                    }
+                }
+            }
+            /// A request, admission, or server error.
+            ///
+            /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/unchanged/post(unchangedWisprFlowImports)/responses/default`.
+            ///
+            /// HTTP response code: `default`.
+            case `default`(statusCode: Swift.Int, Components.Responses.APIError)
+            /// The associated value of the enum case if `self` is `.`default``.
+            ///
+            /// - Throws: An error if `self` is not `.`default``.
+            /// - SeeAlso: `.`default``.
+            public var `default`: Components.Responses.APIError {
+                get throws {
+                    switch self {
+                    case let .`default`(_, response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "default",
+                            response: self
+                        )
+                    }
+                }
+            }
+        }
+        @frozen public enum AcceptableContentType: AcceptableProtocol {
+            case json
+            case other(Swift.String)
+            public init?(rawValue: Swift.String) {
+                switch rawValue.lowercased() {
+                case "application/json":
+                    self = .json
+                default:
+                    self = .other(rawValue)
+                }
+            }
+            public var rawValue: Swift.String {
+                switch self {
+                case let .other(string):
+                    return string
+                case .json:
+                    return "application/json"
+                }
+            }
+            public static var allCases: [Self] {
+                [
+                    .json
+                ]
+            }
+        }
+    }
     /// - Remark: HTTP `POST /v1/imports/wispr-flow`.
     /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/post(beginWisprFlowImport)`.
     public enum BeginWisprFlowImport {

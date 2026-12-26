@@ -83,6 +83,9 @@ public protocol APIProtocol: Sendable {
     /// - Remark: HTTP `POST /v1/imports/wispr-flow/known`.
     /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/known/post(knownWisprFlowIDs)`.
     func knownWisprFlowIDs(_ input: Operations.KnownWisprFlowIDs.Input) async throws -> Operations.KnownWisprFlowIDs.Output
+    /// - Remark: HTTP `POST /v1/imports/wispr-flow/unchanged`.
+    /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/unchanged/post(unchangedWisprFlowImports)`.
+    func unchangedWisprFlowImports(_ input: Operations.UnchangedWisprFlowImports.Input) async throws -> Operations.UnchangedWisprFlowImports.Output
     /// - Remark: HTTP `POST /v1/imports/wispr-flow`.
     /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/post(beginWisprFlowImport)`.
     func beginWisprFlowImport(_ input: Operations.BeginWisprFlowImport.Input) async throws -> Operations.BeginWisprFlowImport.Output
@@ -331,6 +334,17 @@ extension APIProtocol {
         body: Operations.KnownWisprFlowIDs.Input.Body
     ) async throws -> Operations.KnownWisprFlowIDs.Output {
         try await knownWisprFlowIDs(Operations.KnownWisprFlowIDs.Input(
+            headers: headers,
+            body: body
+        ))
+    }
+    /// - Remark: HTTP `POST /v1/imports/wispr-flow/unchanged`.
+    /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/unchanged/post(unchangedWisprFlowImports)`.
+    public func unchangedWisprFlowImports(
+        headers: Operations.UnchangedWisprFlowImports.Input.Headers = .init(),
+        body: Operations.UnchangedWisprFlowImports.Input.Body
+    ) async throws -> Operations.UnchangedWisprFlowImports.Output {
+        try await unchangedWisprFlowImports(Operations.UnchangedWisprFlowImports.Input(
             headers: headers,
             body: body
         ))

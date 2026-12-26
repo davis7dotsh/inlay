@@ -309,6 +309,9 @@ export function createHTTPServer(service: GenerationService) {
   app.post("/v1/imports/wispr-flow/known", (request) =>
     service.knownWisprFlowIDs(validateBody("WisprFlowKnownIDsRequest", request.body)),
   );
+  app.post("/v1/imports/wispr-flow/unchanged", (request) =>
+    service.unchangedWisprFlowImports(validateBody("WisprFlowUnchangedRequest", request.body)),
+  );
   app.post("/v1/imports/wispr-flow", async (request, reply) =>
     reply
       .code(201)

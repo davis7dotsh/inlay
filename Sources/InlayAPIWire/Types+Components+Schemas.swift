@@ -2043,6 +2043,96 @@ extension Components {
                 ])
             }
         }
+        /// - Remark: Generated from `#/components/schemas/WisprFlowUnchangedRequest`.
+        public struct WisprFlowUnchangedRequest: Codable, Hashable, Sendable {
+            /// - Remark: Generated from `#/components/schemas/WisprFlowUnchangedRequest/requests`.
+            public var requests: [Components.Schemas.WisprFlowImportRequest]
+            /// Creates a new `WisprFlowUnchangedRequest`.
+            ///
+            /// - Parameters:
+            ///   - requests:
+            public init(requests: [Components.Schemas.WisprFlowImportRequest]) {
+                self.requests = requests
+            }
+            public enum CodingKeys: String, CodingKey {
+                case requests
+            }
+            public init(from decoder: any Swift.Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                self.requests = try container.decode(
+                    [Components.Schemas.WisprFlowImportRequest].self,
+                    forKey: .requests
+                )
+                try decoder.ensureNoAdditionalProperties(knownKeys: [
+                    "requests"
+                ])
+            }
+        }
+        /// - Remark: Generated from `#/components/schemas/WisprFlowUnchangedResponse`.
+        public struct WisprFlowUnchangedResponse: Codable, Hashable, Sendable {
+            /// - Remark: Generated from `#/components/schemas/WisprFlowUnchangedResponse/MatchesPayload`.
+            public struct MatchesPayloadPayload: Codable, Hashable, Sendable {
+                /// - Remark: Generated from `#/components/schemas/WisprFlowUnchangedResponse/MatchesPayload/sourceID`.
+                public var sourceID: Components.Schemas.Uuid
+                /// - Remark: Generated from `#/components/schemas/WisprFlowUnchangedResponse/MatchesPayload/artifact`.
+                public var artifact: Components.Schemas.WisprFlowArtifactManifest
+                /// Creates a new `MatchesPayloadPayload`.
+                ///
+                /// - Parameters:
+                ///   - sourceID:
+                ///   - artifact:
+                public init(
+                    sourceID: Components.Schemas.Uuid,
+                    artifact: Components.Schemas.WisprFlowArtifactManifest
+                ) {
+                    self.sourceID = sourceID
+                    self.artifact = artifact
+                }
+                public enum CodingKeys: String, CodingKey {
+                    case sourceID
+                    case artifact
+                }
+                public init(from decoder: any Swift.Decoder) throws {
+                    let container = try decoder.container(keyedBy: CodingKeys.self)
+                    self.sourceID = try container.decode(
+                        Components.Schemas.Uuid.self,
+                        forKey: .sourceID
+                    )
+                    self.artifact = try container.decode(
+                        Components.Schemas.WisprFlowArtifactManifest.self,
+                        forKey: .artifact
+                    )
+                    try decoder.ensureNoAdditionalProperties(knownKeys: [
+                        "sourceID",
+                        "artifact"
+                    ])
+                }
+            }
+            /// - Remark: Generated from `#/components/schemas/WisprFlowUnchangedResponse/matches`.
+            public typealias MatchesPayload = [Components.Schemas.WisprFlowUnchangedResponse.MatchesPayloadPayload]
+            /// - Remark: Generated from `#/components/schemas/WisprFlowUnchangedResponse/matches`.
+            public var matches: Components.Schemas.WisprFlowUnchangedResponse.MatchesPayload
+            /// Creates a new `WisprFlowUnchangedResponse`.
+            ///
+            /// - Parameters:
+            ///   - matches:
+            public init(matches: Components.Schemas.WisprFlowUnchangedResponse.MatchesPayload) {
+                self.matches = matches
+            }
+            public enum CodingKeys: String, CodingKey {
+                case matches
+            }
+            public init(from decoder: any Swift.Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                self.matches = try container.decode(
+                    Components.Schemas.WisprFlowUnchangedResponse.MatchesPayload.self,
+                    forKey: .matches
+                )
+                try decoder.ensureNoAdditionalProperties(knownKeys: [
+                    "matches"
+                ])
+            }
+        }
         /// - Remark: Generated from `#/components/schemas/WisprFlowDictionaryArchiveReceipt`.
         public struct WisprFlowDictionaryArchiveReceipt: Codable, Hashable, Sendable {
             /// - Remark: Generated from `#/components/schemas/WisprFlowDictionaryArchiveReceipt/byteCount`.

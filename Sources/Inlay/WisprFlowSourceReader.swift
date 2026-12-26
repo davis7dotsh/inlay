@@ -249,6 +249,11 @@ final class WisprFlowSourceReader: @unchecked Sendable {
         try? FileManager.default.removeItem(at: temporaryDirectory)
     }
 
+    // Flush a pending source-only batch before extracting any known media.
+    func hasMedia(for sourceID: UUID) -> Bool {
+        locators[sourceID]?.contains { row in row.mediaBytes.values.contains { $0 > 0 } } ?? true
+    }
+
     func session(for sourceID: UUID) throws -> WisprFlowSourceSession {
         try Task.checkCancellation()
         lock.lock()
