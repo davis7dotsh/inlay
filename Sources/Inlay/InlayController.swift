@@ -1109,8 +1109,13 @@ final class InlayController: ObservableObject {
                 var record = try await connection.generation(sealed)
                 priorRequestID = record.requestID
                 if record.status == .receiving {
-                    do { record = try await connection.finish(sealed, value: finish) }
-                    catch ServerClientError.rejected(409, _, "conflicting_finish") {
+                    do {
+                        // A successful finish already verified the ID and exact counts.
+                        _ = try await connection.finish(sealed, value: finish)
+                        try addPendingEntry(id: sealed, endpoint: endpoint, finish: finish, isTest: false,
+                                            receipt: manifest.audioReceipt)
+                        return
+                    } catch ServerClientError.rejected(409, _, "conflicting_finish") {
                         // Another finish won the race. Inspect its result rather than cancelling it.
                         record = try await connection.generation(sealed)
                     }
@@ -1712,8 +1717,8 @@ final class InlayController: ObservableObject {
                                     disposition: pending.gate.requiresOriginalSelection ? .historyOnly : nil,
                                     receipt: pending.audioReceipt)
                 pending.sealed = true // A lost response is not a rejected seal.
-                var result: GenerationRecord
-                do { result = try await connection.finish(id, value: finish) }
+                let sealed: FinishResult
+                do { sealed = try await connection.finish(id, value: finish) }
                 catch let ServerClientError.rejected(status, message, code) where (400..<500).contains(status) && ![408, 429].contains(status) {
                     pending.sealed = false // The server answered without sealing, so cancel promptly.
                     throw ServerClientError.rejected(status, message, code)
@@ -1722,7 +1727,9 @@ final class InlayController: ObservableObject {
                 pending.spool.delete()
                 timing.mark(.sealed)
                 try Task.checkCancellation()
-                if !result.status.isTerminal {
+                let result: GenerationRecord
+                if let terminal = sealed.terminal { result = terminal }
+                else {
                     result = try await connection.events(id) { [weak self] record in
                         await self?.applyProgress(record, session: current)
                     }

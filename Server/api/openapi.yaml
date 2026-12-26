@@ -359,8 +359,14 @@ paths:
     post:
       operationId: "finishGeneration"
       responses:
+        "200":
+          description: "Compact receipt for a sealed, non-terminal generation when compact=true."
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/FinishReceipt"
         "202":
-          description: "Success"
+          description: "Full record by default and on terminal replay."
           content:
             "application/json":
               schema:
@@ -380,6 +386,11 @@ paths:
           required: true
           schema:
             "$ref": "#/components/schemas/UUID"
+        - name: "compact"
+          in: "query"
+          required: false
+          schema:
+            type: "boolean"
   "/v1/generations/{id}/cancel":
     post:
       operationId: "cancelGeneration"
@@ -1111,6 +1122,33 @@ components:
           "$ref": "#/components/schemas/UUID"
       required:
         - "inferenceFrames"
+    FinishReceipt:
+      type: "object"
+      additionalProperties: false
+      properties:
+        id:
+          "$ref": "#/components/schemas/UUID"
+        status:
+          type: "string"
+          enum:
+            - "queued"
+            - "transcribing"
+            - "proofreading"
+        inferenceFrames:
+          type: "integer"
+          minimum: 0
+          maximum: 9007199254740991
+          format: "int64"
+        originalFrames:
+          type: ["integer", "null"]
+          minimum: 0
+          maximum: 9007199254740991
+          format: "int64"
+      required:
+        - "id"
+        - "status"
+        - "inferenceFrames"
+        - "originalFrames"
     AudioArtifact:
       type: "object"
       additionalProperties: false

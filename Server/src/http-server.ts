@@ -6,6 +6,7 @@ import {
   MAXIMUM_ARTIFACT_BYTES,
   MAXIMUM_CHUNK_BYTES,
   MAXIMUM_DICTIONARY_BYTES,
+  type FinishReceipt,
   type WisprFlowArtifactName,
 } from "./api.ts";
 import type { RequestActor } from "./devices.ts";
@@ -288,16 +289,32 @@ export function createHTTPServer(service: GenerationService) {
       deviceIDOf(request),
     );
   });
-  app.post<{ Params: IDParams }>("/v1/generations/:id/finish", async (request, reply) =>
-    reply
-      .code(202)
-      .send(
-        await service.finish(
-          identifier(request.params.id),
-          validateBody("FinishGenerationRequest", request.body),
-          deviceIDOf(request),
-        ),
-      ),
+  app.post<{ Params: IDParams; Querystring: { compact?: string } }>(
+    "/v1/generations/:id/finish",
+    async (request, reply) => {
+      const record = await service.finish(
+        identifier(request.params.id),
+        validateBody("FinishGenerationRequest", request.body),
+        deviceIDOf(request),
+      );
+      // A terminal replay already has the result. Only omit the snapshot when
+      // the client will follow the full event stream anyway.
+      const { status, inferenceAudio, originalAudio } = record;
+      if (
+        request.query.compact === "true" &&
+        inferenceAudio &&
+        (status === "queued" || status === "transcribing" || status === "proofreading")
+      ) {
+        const receipt: FinishReceipt = {
+          id: record.id,
+          status,
+          inferenceFrames: inferenceAudio.frameCount,
+          originalFrames: originalAudio?.frameCount ?? null,
+        };
+        return reply.code(200).send(receipt);
+      }
+      return reply.code(202).send(record);
+    },
   );
   app.post<{ Params: IDParams }>("/v1/generations/:id/cancel", (request) =>
     service.cancel(identifier(request.params.id), deviceIDOf(request)),

@@ -68,6 +68,7 @@ export type CreateGenerationRequest = Schemas["CreateGenerationRequest"];
 export type AudioStreamFormat = Schemas["AudioStreamFormat"];
 export type AudioChunkReceipt = Schemas["AudioChunkReceipt"];
 export type FinishGenerationRequest = Schemas["FinishGenerationRequest"];
+export type FinishReceipt = Schemas["FinishReceipt"];
 export type AudioArtifact = Schemas["AudioArtifact"];
 export type ModelProvenance = Schemas["ModelProvenance"];
 export type DeliveryReceipt = Schemas["DeliveryReceipt"];
