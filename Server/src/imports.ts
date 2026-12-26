@@ -477,6 +477,26 @@ function sameImport(record: GenerationRecord, request: WisprFlowImportRequest, e
   return sameArtifacts && sameMetadata;
 }
 
+// Match the complete SQLite value shapes emitted by WisprFlowSourceReader.
+// Unknown or lossy encodings must go through normal staging, not the shortcut.
+function completeSourceValue(column: string, field: JSONValue) {
+  if (!object(field)) return false;
+  const keys = Object.keys(field).length;
+  if (field.type === "null") return keys === 1;
+  if (field.type === "integer") return keys === 2 && Number.isSafeInteger(field.value);
+  if (field.type === "real") return keys === 2 && Number.isFinite(field.value);
+  if (field.type !== "text" && field.type !== "blob") return false;
+  // Even empty media has a size and digest instead of an inline value.
+  if (Object.hasOwn(mediaColumns, column))
+    return keys === 3 && field.byteCount === 0 && field.sha256 === sha256("");
+  if (field.type === "text" && typeof field.value === "string") return keys === 2;
+  return (
+    (field.type === "blob" ? keys === 2 : keys === 3 && field.encoding === "raw-bytes") &&
+    typeof field.base64 === "string" &&
+    Buffer.from(field.base64, "base64").toString("base64") === field.base64
+  );
+}
+
 function completeSourceOnly(data: Buffer, request: WisprFlowImportRequest) {
   const { source, omissions, partial } = validateSourceJSON(data, request);
   if (
@@ -502,22 +522,7 @@ function completeSourceOnly(data: Buffer, request: WisprFlowImportRequest) {
         entity.value.toLowerCase() !== request.sourceID.toLowerCase())
     )
       return false;
-    return fields.every(([column, field]) => {
-      if (
-        !object(field) ||
-        typeof field.type !== "string" ||
-        field.archiveStatus !== undefined ||
-        field.archiveReason !== undefined ||
-        field.artifact !== undefined
-      )
-        return false;
-      if (!Object.hasOwn(mediaColumns, column)) return true;
-      // A numeric SQLite value in a media column isn't a blob. Empty blobs
-      // and text have a size and digest even though there is nothing to upload.
-      if (field.type === "text" || field.type === "blob")
-        return field.byteCount === 0 && field.sha256 === sha256("");
-      return field.byteCount === undefined && ["null", "integer", "real"].includes(field.type);
-    });
+    return fields.every(([column, field]) => completeSourceValue(column, field));
   });
 }
 
