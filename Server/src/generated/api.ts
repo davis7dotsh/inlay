@@ -1239,7 +1239,10 @@ export interface operations {
   };
   recordDelivery: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Request a bodyless acknowledgement. Older servers may still return the full generation. */
+        ackOnly?: boolean;
+      };
       header?: never;
       path: {
         id: components["schemas"]["UUID"];
@@ -1252,7 +1255,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Success */
+      /** @description Delivery recorded or already matched. Returns the full generation by default. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -1260,6 +1263,13 @@ export interface operations {
         content: {
           "application/json": components["schemas"]["GenerationRecord"];
         };
+      };
+      /** @description Delivery recorded or already matched. No body when ackOnly is true. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
       };
       default: components["responses"]["APIError"];
     };

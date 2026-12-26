@@ -285,11 +285,13 @@ extension APIProtocol {
     /// - Remark: Generated from `#/paths//v1/generations/{id}/delivery/post(recordDelivery)`.
     public func recordDelivery(
         path: Operations.RecordDelivery.Input.Path,
+        query: Operations.RecordDelivery.Input.Query = .init(),
         headers: Operations.RecordDelivery.Input.Headers = .init(),
         body: Operations.RecordDelivery.Input.Body
     ) async throws -> Operations.RecordDelivery.Output {
         try await recordDelivery(Operations.RecordDelivery.Input(
             path: path,
+            query: query,
             headers: headers,
             body: body
         ))
