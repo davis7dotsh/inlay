@@ -173,6 +173,12 @@ const shiftRepair = (
 import { DEFAULT_PROOFREADING_PROMPT } from "./generated/shared.ts";
 
 export const defaultProofreadingPrompt = DEFAULT_PROOFREADING_PROMPT;
+type HistorySource = "inlay" | "wispr-flow";
+function historySource(record: GenerationRecord): HistorySource | undefined {
+  if (!record.importedSource) return "inlay";
+  return record.importedSource.provider === "wispr-flow" ? "wispr-flow" : undefined;
+}
+
 // History pages carry the list projection only; full records come from
 // GET /v1/generations/:id. Optional fields stay omitted, never null.
 // The history list shows two lines; detail/copy requests read the full record.
@@ -314,6 +320,8 @@ interface Watcher {
 export class GenerationService {
   private preferences: PreferencesSnapshot = defaultPreferences();
   private records = new Map<string, GenerationRecord>();
+  // One lazy ID order per view (undefined = all), never a snapshot of mutable records.
+  private readonly historyOrder = new Map<HistorySource | undefined, string[]>();
   private deferredArchives = new Set<string>();
   private uploads = new Map<string, Partial<Record<AudioKind, Upload>>>();
   private processingControllers = new Map<string, AbortController>();
@@ -1159,24 +1167,34 @@ export class GenerationService {
     // Synchronous read-copy: do not add an await without re-queueing.
     return this.getInternal(id);
   }
+  private historyIDs(source?: HistorySource) {
+    const cached = this.historyOrder.get(source);
+    if (cached) return cached;
+    const entries = [];
+    for (const record of this.records.values()) {
+      if (source !== undefined && historySource(record) !== source) continue;
+      entries.push({ id: record.id, time: Date.parse(record.createdAt) });
+    }
+    entries.sort((a, b) => b.time - a.time || b.id.localeCompare(a.id));
+    const ids = entries.map(({ id }) => id);
+    this.historyOrder.set(source, ids);
+    return ids;
+  }
+  private invalidateHistory(record: GenerationRecord) {
+    this.historyOrder.delete(undefined);
+    const source = historySource(record);
+    if (source) this.historyOrder.delete(source);
+  }
   async history(limit = 50, before?: string, source?: string): Promise<GenerationPage> {
     // Synchronous read-copy: do not add an await without re-queueing.
     if (!Number.isInteger(limit) || limit < 1 || limit > 100)
       throw new ServiceError(400, "invalid_limit", "History page size must be between 1 and 100.");
     if (source !== undefined && source !== "wispr-flow" && source !== "inlay")
       throw new ServiceError(400, "invalid_source", "Choose Wispr Flow or Inlay history.");
-    const sorted = [...this.records.values()]
-      .filter((record) =>
-        !source || source === "wispr-flow"
-          ? !source || record.importedSource?.provider === "wispr-flow"
-          : !record.importedSource,
-      )
-      .sort(
-        (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id),
-      );
+    const ids = this.historyIDs(source);
     let start = 0;
     if (before) {
-      const index = sorted.findIndex((record) => record.id === before.toUpperCase());
+      const index = ids.indexOf(before.toUpperCase());
       if (index < 0)
         throw new ServiceError(
           400,
@@ -1185,10 +1203,11 @@ export class GenerationService {
         );
       start = index + 1;
     }
-    const items = sorted.slice(start, start + limit);
+    const items = ids.slice(start, start + limit);
     return {
-      items: items.map((item) => this.decorate(copy(summarizeGeneration(item)))),
-      nextCursor: start + items.length < sorted.length ? items.at(-1)?.id : undefined,
+      // Read the live records directly: stored() rejects deferred archives, which stay visible here.
+      items: items.map((id) => this.decorate(copy(summarizeGeneration(this.records.get(id)!)))),
+      nextCursor: start + items.length < ids.length ? items.at(-1) : undefined,
     };
   }
   async events(id: string): Promise<AsyncIterable<GenerationRecord>> {
@@ -1376,6 +1395,7 @@ export class GenerationService {
       await requireRegularDirectory(this.directory(record.id));
       await rm(this.directory(record.id), { recursive: true });
       this.records.delete(record.id);
+      this.invalidateHistory(record);
       this.imports.removeRecord(record);
     });
   }
@@ -1966,7 +1986,17 @@ export class GenerationService {
     this.publish(record);
   }
   private publish(record: GenerationRecord) {
-    this.records.set(record.id.toUpperCase(), copy(record));
+    const id = record.id.toUpperCase();
+    const previous = this.records.get(id);
+    this.records.set(id, copy(record));
+    if (
+      !previous ||
+      previous.createdAt !== record.createdAt ||
+      historySource(previous) !== historySource(record)
+    ) {
+      if (previous) this.invalidateHistory(previous);
+      this.invalidateHistory(record);
+    }
     this.recordVersions.set(record.id, (this.recordVersions.get(record.id) ?? 0) + 1);
     const group = this.subscribers.get(record.id);
     if (group)
