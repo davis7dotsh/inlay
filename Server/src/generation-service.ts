@@ -510,9 +510,9 @@ export class GenerationService {
         );
       await atomicPrivateWrite(path, JSON.stringify(this.preferences));
     }
+    let lastDictionary: { json: string; value: PersonalDictionary } | undefined;
     const requeue: { id: string; createdAt: string }[] = [];
     let quarantined = 0;
-    let lastDictionary: { json: string; value: PersonalDictionary } | undefined;
     for (const name of await readdir(join(data, "generations"))) {
       if (!isUUID(name)) continue;
       const id = name.toUpperCase();
