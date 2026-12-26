@@ -1,5 +1,7 @@
+import CryptoKit
 import Foundation
 import struct Hub.Config
+import InlayCore
 import MLXLMCommon
 import Tokenizers
 
@@ -57,10 +59,7 @@ struct LocalTokenizerPair: Sendable {
             Config.self,
             from: Data(contentsOf: directory.appendingPathComponent("tokenizer_config.json"))
         )
-        let data = try decoder.decode(
-            Config.self,
-            from: Data(contentsOf: directory.appendingPathComponent("tokenizer.json"))
-        )
+        let data = try QwenTokenizerData.load(from: directory, decoder: decoder)
         guard var plainData = data.dictionary(),
               let added = data["added_tokens"].array(), !added.isEmpty,
               let vocabulary = data["model"]["vocab"].dictionary() else {
@@ -157,4 +156,68 @@ struct LocalTokenizerPair: Sendable {
         return tokens
     }
 
+}
+
+/// Decode only the two large BPE fields by type, keeping every other field on
+/// Hub's Config decoder. In particular, never collect vocabulary keys in a
+/// [String: ...] dictionary: Swift String equality folds Unicode equivalents.
+private struct QwenTokenizerData: Decodable {
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    static func load(from directory: URL, decoder: JSONDecoder) throws -> Config {
+        // The full manifest is verified before this read. Check the actual bytes
+        // being specialized too, in case the file changed in between.
+        guard let pin = TextModel.qwen.files.first(where: { $0.filename == "tokenizer.json" }) else {
+            throw EngineFailure(message: "The local tokenizer configuration is invalid.")
+        }
+        let bytes = try Data(contentsOf: directory.appendingPathComponent(pin.filename))
+        guard bytes.count == pin.byteCount,
+              SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == pin.sha256 else {
+            throw EngineFailure(message: "Download the verified local text model first.")
+        }
+        return try decoder.decode(Self.self, from: bytes).value
+    }
+
+    let value: Config
+
+    init(from decoder: any Swift.Decoder) throws {
+        let root = try decoder.container(keyedBy: Key.self)
+        let model = try root.nestedContainer(keyedBy: Key.self, forKey: Key(stringValue: "model"))
+        let vocab = try model.nestedContainer(keyedBy: Key.self, forKey: Key(stringValue: "vocab"))
+        let keys = vocab.allKeys
+        var ids = [Config.Key: Config](minimumCapacity: keys.count)
+        for key in keys {
+            ids[Config.Key(key.stringValue)] = Config(try vocab.decode(Int.self, forKey: key))
+        }
+
+        var fields = try Self.otherFields(in: model, excluding: ["vocab", "merges"])
+        let merges = try model.decode([[String]].self, forKey: Key(stringValue: "merges"))
+        guard fields["type"]?.string() == "BPE", merges.allSatisfy({ $0.count == 2 }) else {
+            throw EngineFailure(message: "The local tokenizer configuration is invalid.")
+        }
+        fields["vocab"] = Config(ids)
+        fields["merges"] = Config(merges.map { pair in Config(pair.map { Config($0) }) })
+
+        var data = try Self.otherFields(in: root, excluding: ["model"])
+        data["model"] = Config(fields)
+        value = Config(data)
+    }
+
+    private static func otherFields(
+        in object: KeyedDecodingContainer<Key>, excluding: Set<Config.Key>
+    ) throws -> [Config.Key: Config] {
+        var fields: [Config.Key: Config] = [:]
+        for key in object.allKeys {
+            let name = Config.Key(key.stringValue)
+            if !excluding.contains(name) {
+                fields[name] = try object.decode(Config.self, forKey: key)
+            }
+        }
+        return fields
+    }
 }

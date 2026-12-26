@@ -320,6 +320,22 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/imports/wispr-flow/unchanged": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post: operations["unchangedWisprFlowImports"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/imports/wispr-flow": {
     parameters: {
       query?: never;
@@ -666,6 +682,15 @@ export interface components {
     };
     WisprFlowKnownIDsResponse: {
       knownSourceIDs: components["schemas"]["UUID"][];
+    };
+    WisprFlowUnchangedRequest: {
+      requests: components["schemas"]["WisprFlowImportRequest"][];
+    };
+    WisprFlowUnchangedResponse: {
+      matches: {
+        sourceID: components["schemas"]["UUID"];
+        artifact: components["schemas"]["WisprFlowArtifactManifest"];
+      }[];
     };
     WisprFlowDictionaryArchiveReceipt: {
       byteCount: number;
@@ -1054,7 +1079,10 @@ export interface operations {
   };
   getGeneration: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option. */
+        terminalOnly?: boolean;
+      };
       header?: {
         /** @description Use pending to opt in to revalidation of a copy-only result. */
         "Inlay-Revalidate"?: string;
@@ -1078,6 +1106,13 @@ export interface operations {
         content: {
           "application/json": components["schemas"]["GenerationRecord"];
         };
+      };
+      /** @description No content. The generation is not terminal and terminalOnly=true was requested. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
       };
       /** @description Unchanged pending result. No body. */
       304: {
@@ -1219,7 +1254,10 @@ export interface operations {
   };
   recordDelivery: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Request a bodyless acknowledgement. Older servers may still return the full generation. */
+        ackOnly?: boolean;
+      };
       header?: never;
       path: {
         id: components["schemas"]["UUID"];
@@ -1232,7 +1270,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Success */
+      /** @description Delivery recorded or already matched. Returns the full generation by default. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -1240,6 +1278,13 @@ export interface operations {
         content: {
           "application/json": components["schemas"]["GenerationRecord"];
         };
+      };
+      /** @description Delivery recorded or already matched. No body when ackOnly is true. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
       };
       default: components["responses"]["APIError"];
     };
@@ -1345,6 +1390,31 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["WisprFlowKnownIDsResponse"];
+        };
+      };
+      default: components["responses"]["APIError"];
+    };
+  };
+  unchangedWisprFlowImports: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WisprFlowUnchangedRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified unchanged, complete source-only sessions. No staging or archive writes. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WisprFlowUnchangedResponse"];
         };
       };
       default: components["responses"]["APIError"];

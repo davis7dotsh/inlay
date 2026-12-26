@@ -1706,6 +1706,21 @@ public enum Operations {
                 }
             }
             public var path: Operations.GetGeneration.Input.Path
+            /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/query`.
+            public struct Query: Sendable, Hashable {
+                /// Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option.
+                ///
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/query/terminalOnly`.
+                public var terminalOnly: Swift.Bool?
+                /// Creates a new `Query`.
+                ///
+                /// - Parameters:
+                ///   - terminalOnly: Return 204 instead of a pending record. Completed, failed and cancelled records are always returned in full. Older v4 servers may ignore this option.
+                public init(terminalOnly: Swift.Bool? = nil) {
+                    self.terminalOnly = terminalOnly
+                }
+            }
+            public var query: Operations.GetGeneration.Input.Query
             /// - Remark: Generated from `#/paths/v1/generations/{id}/GET/header`.
             public struct Headers: Sendable, Hashable {
                 /// Use pending to opt in to revalidation of a copy-only result.
@@ -1738,12 +1753,15 @@ public enum Operations {
             ///
             /// - Parameters:
             ///   - path:
+            ///   - query:
             ///   - headers:
             public init(
                 path: Operations.GetGeneration.Input.Path,
+                query: Operations.GetGeneration.Input.Query = .init(),
                 headers: Operations.GetGeneration.Input.Headers = .init()
             ) {
                 self.path = path
+                self.query = query
                 self.headers = headers
             }
         }
@@ -1815,6 +1833,41 @@ public enum Operations {
                     default:
                         try throwUnexpectedResponseStatus(
                             expectedStatus: "ok",
+                            response: self
+                        )
+                    }
+                }
+            }
+            public struct NoContent: Sendable, Hashable {
+                /// Creates a new `NoContent`.
+                public init() {}
+            }
+            /// No content. The generation is not terminal and terminalOnly=true was requested.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/get(getGeneration)/responses/204`.
+            ///
+            /// HTTP response code: `204 noContent`.
+            case noContent(Operations.GetGeneration.Output.NoContent)
+            /// No content. The generation is not terminal and terminalOnly=true was requested.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/get(getGeneration)/responses/204`.
+            ///
+            /// HTTP response code: `204 noContent`.
+            public static var noContent: Self {
+                .noContent(.init())
+            }
+            /// The associated value of the enum case if `self` is `.noContent`.
+            ///
+            /// - Throws: An error if `self` is not `.noContent`.
+            /// - SeeAlso: `.noContent`.
+            public var noContent: Operations.GetGeneration.Output.NoContent {
+                get throws {
+                    switch self {
+                    case let .noContent(response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "noContent",
                             response: self
                         )
                     }
@@ -2696,6 +2749,21 @@ public enum Operations {
                 }
             }
             public var path: Operations.RecordDelivery.Input.Path
+            /// - Remark: Generated from `#/paths/v1/generations/{id}/delivery/POST/query`.
+            public struct Query: Sendable, Hashable {
+                /// Request a bodyless acknowledgement. Older servers may still return the full generation.
+                ///
+                /// - Remark: Generated from `#/paths/v1/generations/{id}/delivery/POST/query/ackOnly`.
+                public var ackOnly: Swift.Bool?
+                /// Creates a new `Query`.
+                ///
+                /// - Parameters:
+                ///   - ackOnly: Request a bodyless acknowledgement. Older servers may still return the full generation.
+                public init(ackOnly: Swift.Bool? = nil) {
+                    self.ackOnly = ackOnly
+                }
+            }
+            public var query: Operations.RecordDelivery.Input.Query
             /// - Remark: Generated from `#/paths/v1/generations/{id}/delivery/POST/header`.
             public struct Headers: Sendable, Hashable {
                 public var accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.RecordDelivery.AcceptableContentType>]
@@ -2718,14 +2786,17 @@ public enum Operations {
             ///
             /// - Parameters:
             ///   - path:
+            ///   - query:
             ///   - headers:
             ///   - body:
             public init(
                 path: Operations.RecordDelivery.Input.Path,
+                query: Operations.RecordDelivery.Input.Query = .init(),
                 headers: Operations.RecordDelivery.Input.Headers = .init(),
                 body: Operations.RecordDelivery.Input.Body
             ) {
                 self.path = path
+                self.query = query
                 self.headers = headers
                 self.body = body
             }
@@ -2759,7 +2830,7 @@ public enum Operations {
                     self.body = body
                 }
             }
-            /// Success
+            /// Delivery recorded or already matched. Returns the full generation by default.
             ///
             /// - Remark: Generated from `#/paths//v1/generations/{id}/delivery/post(recordDelivery)/responses/200`.
             ///
@@ -2777,6 +2848,41 @@ public enum Operations {
                     default:
                         try throwUnexpectedResponseStatus(
                             expectedStatus: "ok",
+                            response: self
+                        )
+                    }
+                }
+            }
+            public struct NoContent: Sendable, Hashable {
+                /// Creates a new `NoContent`.
+                public init() {}
+            }
+            /// Delivery recorded or already matched. No body when ackOnly is true.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/delivery/post(recordDelivery)/responses/204`.
+            ///
+            /// HTTP response code: `204 noContent`.
+            case noContent(Operations.RecordDelivery.Output.NoContent)
+            /// Delivery recorded or already matched. No body when ackOnly is true.
+            ///
+            /// - Remark: Generated from `#/paths//v1/generations/{id}/delivery/post(recordDelivery)/responses/204`.
+            ///
+            /// HTTP response code: `204 noContent`.
+            public static var noContent: Self {
+                .noContent(.init())
+            }
+            /// The associated value of the enum case if `self` is `.noContent`.
+            ///
+            /// - Throws: An error if `self` is not `.noContent`.
+            /// - SeeAlso: `.noContent`.
+            public var noContent: Operations.RecordDelivery.Output.NoContent {
+                get throws {
+                    switch self {
+                    case let .noContent(response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "noContent",
                             response: self
                         )
                     }
@@ -3474,6 +3580,144 @@ public enum Operations {
             /// A request, admission, or server error.
             ///
             /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/known/post(knownWisprFlowIDs)/responses/default`.
+            ///
+            /// HTTP response code: `default`.
+            case `default`(statusCode: Swift.Int, Components.Responses.APIError)
+            /// The associated value of the enum case if `self` is `.`default``.
+            ///
+            /// - Throws: An error if `self` is not `.`default``.
+            /// - SeeAlso: `.`default``.
+            public var `default`: Components.Responses.APIError {
+                get throws {
+                    switch self {
+                    case let .`default`(_, response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "default",
+                            response: self
+                        )
+                    }
+                }
+            }
+        }
+        @frozen public enum AcceptableContentType: AcceptableProtocol {
+            case json
+            case other(Swift.String)
+            public init?(rawValue: Swift.String) {
+                switch rawValue.lowercased() {
+                case "application/json":
+                    self = .json
+                default:
+                    self = .other(rawValue)
+                }
+            }
+            public var rawValue: Swift.String {
+                switch self {
+                case let .other(string):
+                    return string
+                case .json:
+                    return "application/json"
+                }
+            }
+            public static var allCases: [Self] {
+                [
+                    .json
+                ]
+            }
+        }
+    }
+    /// - Remark: HTTP `POST /v1/imports/wispr-flow/unchanged`.
+    /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/unchanged/post(unchangedWisprFlowImports)`.
+    public enum UnchangedWisprFlowImports {
+        public static let id: Swift.String = "unchangedWisprFlowImports"
+        public struct Input: Sendable, Hashable {
+            /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/header`.
+            public struct Headers: Sendable, Hashable {
+                public var accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.UnchangedWisprFlowImports.AcceptableContentType>]
+                /// Creates a new `Headers`.
+                ///
+                /// - Parameters:
+                ///   - accept:
+                public init(accept: [OpenAPIRuntime.AcceptHeaderContentType<Operations.UnchangedWisprFlowImports.AcceptableContentType>] = .defaultValues()) {
+                    self.accept = accept
+                }
+            }
+            public var headers: Operations.UnchangedWisprFlowImports.Input.Headers
+            /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/requestBody`.
+            @frozen public enum Body: Sendable, Hashable {
+                /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/requestBody/content/application\/json`.
+                case json(Components.Schemas.WisprFlowUnchangedRequest)
+            }
+            public var body: Operations.UnchangedWisprFlowImports.Input.Body
+            /// Creates a new `Input`.
+            ///
+            /// - Parameters:
+            ///   - headers:
+            ///   - body:
+            public init(
+                headers: Operations.UnchangedWisprFlowImports.Input.Headers = .init(),
+                body: Operations.UnchangedWisprFlowImports.Input.Body
+            ) {
+                self.headers = headers
+                self.body = body
+            }
+        }
+        @frozen public enum Output: Sendable, Hashable {
+            public struct Ok: Sendable, Hashable {
+                /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/responses/200/content`.
+                @frozen public enum Body: Sendable, Hashable {
+                    /// - Remark: Generated from `#/paths/v1/imports/wispr-flow/unchanged/POST/responses/200/content/application\/json`.
+                    case json(Components.Schemas.WisprFlowUnchangedResponse)
+                    /// The associated value of the enum case if `self` is `.json`.
+                    ///
+                    /// - Throws: An error if `self` is not `.json`.
+                    /// - SeeAlso: `.json`.
+                    public var json: Components.Schemas.WisprFlowUnchangedResponse {
+                        get throws {
+                            switch self {
+                            case let .json(body):
+                                return body
+                            }
+                        }
+                    }
+                }
+                /// Received HTTP response body
+                public var body: Operations.UnchangedWisprFlowImports.Output.Ok.Body
+                /// Creates a new `Ok`.
+                ///
+                /// - Parameters:
+                ///   - body: Received HTTP response body
+                public init(body: Operations.UnchangedWisprFlowImports.Output.Ok.Body) {
+                    self.body = body
+                }
+            }
+            /// Verified unchanged, complete source-only sessions. No staging or archive writes.
+            ///
+            /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/unchanged/post(unchangedWisprFlowImports)/responses/200`.
+            ///
+            /// HTTP response code: `200 ok`.
+            case ok(Operations.UnchangedWisprFlowImports.Output.Ok)
+            /// The associated value of the enum case if `self` is `.ok`.
+            ///
+            /// - Throws: An error if `self` is not `.ok`.
+            /// - SeeAlso: `.ok`.
+            public var ok: Operations.UnchangedWisprFlowImports.Output.Ok {
+                get throws {
+                    switch self {
+                    case let .ok(response):
+                        return response
+                    default:
+                        try throwUnexpectedResponseStatus(
+                            expectedStatus: "ok",
+                            response: self
+                        )
+                    }
+                }
+            }
+            /// A request, admission, or server error.
+            ///
+            /// - Remark: Generated from `#/paths//v1/imports/wispr-flow/unchanged/post(unchangedWisprFlowImports)/responses/default`.
             ///
             /// HTTP response code: `default`.
             case `default`(statusCode: Swift.Int, Components.Responses.APIError)

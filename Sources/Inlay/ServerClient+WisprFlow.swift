@@ -17,6 +17,21 @@ extension ServerClient {
         return known
     }
 
+    func unchangedWisprFlowImports(_ requests: [WisprFlowImportRequest]) async throws -> Set<UUID> {
+        let body = try Self.encode(WisprFlowUnchangedRequest(requests: requests))
+        guard body.count <= 262_144 else { throw ServerClientError.invalidResponse }
+        let result: WisprFlowUnchangedResponse = try await json(
+            path: "v1/imports/wispr-flow/unchanged", method: "POST", body: body, requiredStatus: 200)
+        var matches = Set<UUID>()
+        for match in result.matches {
+            guard let request = requests.first(where: { $0.sourceID == match.sourceID }),
+                  request.artifacts == [match.artifact], matches.insert(match.sourceID).inserted else {
+                throw ServerClientError.invalidResponse
+            }
+        }
+        return matches
+    }
+
     func beginWisprFlowImport(_ value: WisprFlowImportRequest) async throws -> WisprFlowImportSession {
         try await json(path: "v1/imports/wispr-flow", method: "POST", body: Self.encode(value))
     }
